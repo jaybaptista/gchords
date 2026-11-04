@@ -61,12 +61,19 @@ class GChords(object):
 
         files: array of csv paths. Row order and per-file boundaries are
             recorded so that write_to_pool() can later write results back
-            to each original file.
+            to each original file. A file may be empty (header only), e.g. a
+            realization that drew zero GCs; it keeps a zero-length slot in
+            the boundaries and is written back header-only.
         '''
         self.pool_files = list(files)
         dfs = [pd.read_csv(f) for f in self.pool_files]
         self.pool_boundaries = np.cumsum([0] + [len(df) for df in dfs])
-        self.set_particle_tags(pd.concat(dfs, ignore_index=True))
+        # pandas reads a header-only csv with object-dtype columns, and concatenating it upcasts the integer
+        # columns (halo_index, nimbus_index, ...) of the other files to object. Empty frames add no rows, so
+        # leave them out of the concatenation; pool_boundaries above still records their zero-length slots.
+        nonempty = [df for df in dfs if len(df) > 0]
+        tags = pd.concat(nonempty, ignore_index=True) if nonempty else dfs[0]
+        self.set_particle_tags(tags)
 
     def write_to_pool(self, xv=True, bound=False):
         '''
@@ -362,8 +369,11 @@ class GChords(object):
         edges[1:] = np.cumsum(sizes)
         starts = edges[:-1]
         
-        # flattened index of particles tagged with GCs
-        self.particle_tags["particle_index"] = self.particle_tags["nimbus_index"] + starts[self.particle_tags["halo_index"]]
+        # flattened index of particles tagged with GCs; explicit int64 so an empty or object-dtype tag table
+        # (e.g. read from a header-only realization csv) still indexes `starts`
+        halo_index = self.particle_tags["halo_index"].to_numpy(dtype=np.int64)
+        nimbus_index = self.particle_tags["nimbus_index"].to_numpy(dtype=np.int64)
+        self.particle_tags["particle_index"] = nimbus_index + starts[halo_index]
         return self.particle_tags["particle_index"].unique()
 
     def compute_cluster_tidal_field(self, potential, write_dir='tidal_field.npz', batch_size=1):
@@ -373,6 +383,11 @@ class GChords(object):
         batch_size: number of orbits whose samples are evaluated in one potential.tidal_strength call. Each point is
         evaluated independently, so the result does not depend on it; larger batches give agama's OpenMP threads
         more points per call (useful for many-component subhalo potentials). 1 = one call per orbit.
+
+        Samples where the potential's tidal tensor is not finite (potential.tidal_strength returns NaN, e.g. an orbit
+        passing within ~0.03 of a multipole's centre) are filled by linear interpolation in time between the
+        track's finite neighbouring samples; each orbit has 100 samples per snapshot, so a lone bad sample changes
+        little. A track with no finite sample raises ValueError. The number of filled samples is printed.
         '''
         if self.particle_tracks is None:
             raise ValueError("No particle tracks found. Run track_clusters() first.")
@@ -383,6 +398,7 @@ class GChords(object):
         _int_st = [None] * n_tracks
 
         age_int = self.interface.cosmology.age(1/self.interface.scale_factors - 1) / 0.97779222
+        n_filled, n_filled_tracks, r_bad_min = 0, 0, np.inf
 
         with tqdm(total=n_tracks) as bar:
             for b0 in range(0, n_tracks, max(1, int(batch_size))):
@@ -416,14 +432,31 @@ class GChords(object):
                     t_all = np.concatenate([b[1] for b in batch])
                     st_all = np.atleast_1d(potential.tidal_strength(x_all, t=t_all / 0.97779222)) * 1.0459401725324529
                     off = 0
-                    for k, t_sample, _ in batch:
+                    for k, t_sample, x_sample in batch:
                         st_sample = st_all[off:off + len(t_sample)]
                         off += len(t_sample)
+                        bad = ~np.isfinite(st_sample)
+                        if bad.any():
+                            if bad.all():
+                                raise ValueError(
+                                    f"Tidal strength is non-finite at every sample of track {k} "
+                                    f"(particle_index {self.particle_indices[k]})."
+                                )
+                            st_sample = st_sample.copy()
+                            st_sample[bad] = np.interp(t_sample[bad], t_sample[~bad], st_sample[~bad])
+                            n_filled += int(bad.sum())
+                            n_filled_tracks += 1
+                            r_bad = np.linalg.norm(x_sample[bad], axis=1)
+                            r_bad_min = min(r_bad_min, float(r_bad.min()))
                         _t[k] = t_sample
                         _st[k] = st_sample
                         spl_st = PchipInterpolator(t_sample, np.sqrt(st_sample)) # root of tidal frequency is `tidal strength`
                         _int_st[k] = spl_st.integrate(t_sample[0], t_sample[-1])
                 bar.update(min(n_tracks, b0 + max(1, int(batch_size))) - b0)
+
+        if n_filled:
+            print(f"compute_cluster_tidal_field: filled {n_filled} non-finite tidal-strength samples on "
+                  f"{n_filled_tracks} track(s) by interpolation in time (closest bad sample at r = {r_bad_min:.3g}).")
 
         np.savez_compressed(
             write_dir,

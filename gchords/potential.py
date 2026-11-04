@@ -431,17 +431,27 @@ class AgamaPotential(Potential):
         return tidal_tensors[0] if tidal_tensors.shape[0] == 1 else tidal_tensors
     
     def tidal_strength(self, x, t=0.0):
+        '''
+        Largest absolute eigenvalue of the tidal tensor at each point. A point where agama returns a non-finite
+        tensor (seen for a Symphony host multipole at r ~ 0.03 from its centre) gets NaN instead of raising, so
+        callers can decide how to fill it; see compute_cluster_tidal_field.
+        '''
         tidal_tensor = self.tidal_tensor(x, t)
         if tidal_tensor.ndim == 3:
             if (tidal_tensor.shape[0] == 3) and (tidal_tensor.shape[1] == 3):
                 tidal_tensor = np.moveaxis(tidal_tensor, -1, 0)
-            eigenvalues = np.linalg.eigvals(tidal_tensor)
-            
-            if eigenvalues.shape[0] == 1:
-                return np.max(np.abs(eigenvalues))
+            finite = np.isfinite(tidal_tensor).all(axis=(1, 2))
+            strength = np.full(len(tidal_tensor), np.nan)
+            if finite.any():
+                strength[finite] = np.max(np.abs(np.linalg.eigvals(tidal_tensor[finite])), axis=1)
+
+            if strength.shape[0] == 1:
+                return strength[0]
             else:
-                return np.max(np.abs(eigenvalues), axis=1)
+                return strength
         else:
+            if not np.isfinite(tidal_tensor).all():
+                return np.nan
             eigenvalues = np.linalg.eigvals(tidal_tensor)
             return np.max(np.abs(eigenvalues))
 
