@@ -81,17 +81,32 @@ class MamikonyanRelaxationMassLossModel(RelaxationMassLossModel):
         dM/dt = -A*sqrt(alpha) - B*(dalpha/dt)/sqrt(alpha)*M
 
     active only while alpha > 0; the B term only engages while alpha is increasing.
+
+    Units. Mamikonyan+2017 calibrate on N-body models in Henon units with the tidal eigenvalue alpha_1 in units of
+    t_dv^-2, scaled to t_dv = 1 Myr, and quote A ~ 3.4 Msun and B ~ 0.135 (no unit given). In the B term,
+    B * dalpha / sqrt(alpha) = 2 B d sqrt(alpha) is dimensionless, so B carries the calibration's time unit:
+    B = 0.135 t_dv = 0.135 Myr. A * sqrt(alpha) is a mass per time in any time unit, so A = 3.4 Msun as quoted.
+
+    Here alpha is in Gyr^-2 (as written by GChords.compute_cluster_tidal_field) and t is in units of time_unit_gyr
+    (Agama's 0.97779222 Gyr), so the rate returned is in Msun per that time unit:
+        dM/dt = -A sqrt(alpha) * time_unit_gyr - (B * B_time_unit_gyr) * (dalpha/dt) / sqrt(alpha) * M.
+    Before 2026-11-04 B was applied with sqrt(alpha) in Gyr^-1, i.e. as 0.135 Gyr, making the B term 1000x too
+    strong; MamikonyanMassLossModel(B_time_unit_gyr=1.0, time_unit_gyr=1.0) reproduces that old behaviour.
     """
-    def __init__(self, A=3.4, B=0.135):
-        self.A = A
-        self.B = B
+    def __init__(self, A=3.4, B=0.135, B_time_unit_gyr=1e-3, time_unit_gyr=0.97779222):
+        self.A = A                                  # Msun
+        self.B = B                                  # in units of B_time_unit_gyr (Mamikonyan+2017: t_dv = 1 Myr)
+        self.B_time_unit_gyr = B_time_unit_gyr
+        self.time_unit_gyr = time_unit_gyr          # Gyr per unit of the integration time t
+        self.B_gyr = B * B_time_unit_gyr            # B in Gyr, matching sqrt(alpha) in Gyr^-1
 
     def _mass_loss_rate(self, m_cl, alpha, dalpha_dt):
+        # alpha in Gyr^-2; dalpha_dt in Gyr^-2 per unit of t; returns dM/dt in Msun per unit of t
         if m_cl <= 0:
             return 0.0
-        rate = self.A * np.sqrt(alpha)
+        rate = self.A * np.sqrt(alpha) * self.time_unit_gyr
         if dalpha_dt > 0:
-            rate += self.B * dalpha_dt / np.sqrt(alpha) * m_cl
+            rate += self.B_gyr * dalpha_dt / np.sqrt(alpha) * m_cl
         return -rate
 
 class FiducialMassLossModel(MassLossModel):
@@ -121,9 +136,15 @@ class FiducialMassLossModel(MassLossModel):
 
 
 class MamikonyanMassLossModel(MassLossModel):
-    def __init__(self, A=3.4, B=0.135):
+    '''
+    Mass loss from MamikonyanRelaxationMassLossModel (see its docstring for the units of A, B and alpha).
+    evolve_mass takes time in units of time_unit_gyr (Agama units, as written by compute_cluster_tidal_field) and
+    tidal_strength in Gyr^-2.
+    '''
+    def __init__(self, A=3.4, B=0.135, B_time_unit_gyr=1e-3, time_unit_gyr=0.97779222):
         super().__init__(
-            relaxation_model=MamikonyanRelaxationMassLossModel(A=A, B=B),
+            relaxation_model=MamikonyanRelaxationMassLossModel(A=A, B=B, B_time_unit_gyr=B_time_unit_gyr,
+                                                               time_unit_gyr=time_unit_gyr),
             stellar_evolution_model=NoStellarEvolutionModel(),
         )
 
