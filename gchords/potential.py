@@ -666,40 +666,15 @@ class SymphonyPotential(AgamaPotential):
             E = K + U
 
             # nearest bound particle to each target radius, each particle used at most once
-            bound_idx = np.where(ok & (E < 0) & (r > 0))[0]
-            if len(bound_idx) == 0:
+            tab = circular_table_from_particles(r, U, E, ok, mp, r_target, spacing=spacing, k_density=k_density)
+            if tab is None:
                 continue
-            bound_idx = bound_idx[np.argsort(r[bound_idx])]
-            r_b = r[bound_idx]
-            coord = np.log10 if spacing == 'log' else (lambda a: a)
-            j = np.clip(np.searchsorted(coord(r_b), coord(r_target)), 1, len(r_b) - 1)
-            j = np.where(np.abs(coord(r_b[j - 1]) - coord(r_target)) <= np.abs(coord(r_b[j]) - coord(r_target)),
-                         j - 1, j) if len(r_b) > 1 else np.zeros(n_points, dtype=int)
-            sel = bound_idx[np.unique(j)]
-            n_sel = len(sel)
-
-            # enclosed mass and local density from the valid particles, as seen by profile_info
-            r_valid = np.sort(r[ok])
-            r_s = r[sel]
-            n_enc = np.searchsorted(r_valid, r_s)
-            M = n_enc * mp
-            lo = np.clip(n_enc - k_density, 0, len(r_valid) - 1)
-            hi = np.clip(n_enc + k_density, 0, len(r_valid) - 1)
-            dMdr = (hi - lo) * mp / (r_valid[hi] - r_valid[lo])
-            rho = dMdr / (4 * np.pi * r_s**2)
-
-            lam_t = G * M / r_s**3
-            lam_r = 4 * np.pi * G * rho - 2 * G * M / r_s**3
-            K_circ = G * M / (2 * r_s)
-
-            row = slice(0, n_sel)
+            sel = tab['particle']
+            row = slice(0, len(sel))
             out['particle_index'][i, row] = sel
-            out['r'][i, row], out['M_enc'][i, row] = r_s, M
-            out['U'][i, row], out['K'][i, row], out['E'][i, row] = U[sel], K[sel], E[sel]
-            out['K_circ'][i, row], out['E_circ'][i, row] = K_circ, U[sel] + K_circ
-            out['lambda_r'][i, row], out['lambda_t'][i, row] = lam_r, lam_t
-            # (km/s/kpc)^2 -> Gyr^-2, as in GChords.compute_cluster_tidal_field
-            out['tidal_strength'][i, row] = np.maximum(np.abs(lam_r), np.abs(lam_t)) * 1.0459401725324529
+            out['K'][i, row] = K[sel]
+            for key in ('r', 'M_enc', 'U', 'E', 'K_circ', 'E_circ', 'lambda_r', 'lambda_t', 'tidal_strength'):
+                out[key][i, row] = tab[key]
 
         out.update(snapshots=snapshots, scale_factor=self.interface.scale_factors[snapshots],
                    time=self._agama_times()[snapshots], r_target=r_target)
@@ -891,33 +866,12 @@ class SymphonyPotential(AgamaPotential):
                 return
             r_conv = get_convergence_radius(params, self.interface.scale_factors[snapshot])
 
-            # bound particles of every subhalo inside the host
-            ids, xs, owner = [], [], []
-            for i in range(1, n_halo):
-                if not (rs['ok'][i, snapshot] and 0 <= first_infall[i] <= snapshot):
-                    continue
-                p = p_all[i]
-                ok = p['ok']
-                if np.sum(ok) < n_min:
-                    continue
-                b = is_bound(p['x'][ok], p['v'][ok], rs['x'][i, snapshot], rs['v'][i, snapshot], params)
-                if np.sum(b) < n_min:
-                    continue
-                ids.append(p['id'][ok][b])
-                xs.append(p['x'][ok][b])
-                owner.append(np.full(np.sum(b), i))
+            # bound particles of every subhalo inside the host, each given to one subhalo (subhalo_ownership)
+            own = subhalo_ownership(p_all, rs, first_infall, snapshot, params, n_min)
+            ids, xs, owner = own['ids'], own['x'], own['owner']
 
             claimed = []
-            if ids:
-                ids, xs, owner = np.concatenate(ids), np.concatenate(xs), np.concatenate(owner)
-                # a particle bound to several subhalos goes to the one with the fewest bound particles
-                n_bound = np.bincount(owner, minlength=n_halo)[owner]
-                order = np.lexsort((owner, n_bound, ids))
-                ids, xs, owner = ids[order], xs[order], owner[order]
-                first = np.ones(len(ids), dtype=bool)
-                first[1:] = ids[1:] != ids[:-1]
-                ids, xs, owner = ids[first], xs[first], owner[first]
-
+            if len(ids):
                 for i in np.unique(owner):
                     sel = owner == i
                     if np.sum(sel) < n_min:
@@ -1023,24 +977,161 @@ class SymphonyPotential(AgamaPotential):
         with open(os.path.join(self.write_dir, 'potential.ini'), 'w') as f:
             f.write("\n".join(lines) + "\n")
 
-def is_bound(q, p, subhalo_pos, subhalo_vel, params):
+def bound_state(q, p, subhalo_pos, subhalo_vel, params):
+    '''
+    The iterative unbinding of is_bound, with its last pass kept.
+
+    Three passes: the specific energy E = |p - subhalo_vel|^2 / 2 + U of every particle, with U the
+    symlib.profile_info potential (km^2/s^2, its raw PE * vmax**2 including the outer-boundary term) of the
+    particles still bound after the previous pass, about subhalo_pos; then bound = E < 0.
+
+    Returns a dict:
+        ok      (N,) bool   bound after the last pass (what is_bound returns)
+        E, U    (N,)        energy and potential of every particle in the last pass (NaN if no pass ran)
+        ok_used (N,) bool   the particles whose mass made that U (bound after the second-to-last pass)
+        r       (N,)        |q - subhalo_pos| (physical kpc)
+    E is the energy the bound / unbound decision of every particle was made with, so for a bound particle it is
+    its binding energy to the subhalo in the same potential as U.
+    '''
+    q, p = np.asarray(q), np.asarray(p)
+    n = len(q)
+    out = dict(ok=np.zeros(n, dtype=bool), E=np.full(n, np.nan), U=np.full(n, np.nan),
+               ok_used=np.zeros(n, dtype=bool), r=np.full(n, np.nan))
+    if (q.size == 0) or (n == 0):
+        return out
     dq = q - subhalo_pos
     dp = p - subhalo_vel
+    out['r'] = np.linalg.norm(dq, axis=1)
 
     ke = np.sum(dp**2, axis=1) / 2
-    ok = np.ones(len(ke), dtype=bool)
-
-    if (dq.size == 0) or (len(ke) == 0):
-        return np.array([], dtype=bool)
+    ok = np.ones(n, dtype=bool)
 
     for _ in range(3):
-        if (np.sum(ok) == 0) or (len(dq) == 0):
-            return ok
+        if np.sum(ok) == 0:
+            break
         _, vmax, pe, _ = symlib.profile_info(params, dq, ok=ok)
-        E = ke + pe * vmax**2
-        ok = E < 0
+        out['ok_used'] = ok
+        out['U'] = pe * vmax**2
+        out['E'] = ke + out['U']
+        ok = out['E'] < 0
 
-    return ok
+    out['ok'] = ok
+    return out
+
+
+def is_bound(q, p, subhalo_pos, subhalo_vel, params):
+    if (np.asarray(q).size == 0) or (len(p) == 0):
+        return np.array([], dtype=bool)
+    return bound_state(q, p, subhalo_pos, subhalo_vel, params)['ok']
+
+
+def subhalo_ownership(p_all, rs, first_infall, snapshot, params, n_min, only_ids=None, keep_state=False):
+    '''
+    Which subhalo each particle is bound to at one snapshot, by construct_potential_subhalo's rule (which calls
+    this): every subhalo i >= 1 that has fallen into the host (0 <= first_infall[i] <= snapshot) and is tracked by
+    Rockstar (rs['ok'][i, snapshot]) and has at least n_min valid particles has those particles cut to the ones bound
+    to it (is_bound, about its Rockstar position and velocity); subhalos with fewer than n_min bound particles are
+    dropped; a particle bound to several (nested) subhalos goes to the one with the fewest bound particles.
+
+    Whether the subhalo then gets a potential is decided by the caller (construct_potential_subhalo needs n_min of
+    them left after this assignment, and a successful SubhaloModel.build()).
+
+    only_ids: if given, only subhalos whose valid particles include one of these ids are considered, and only these
+        ids are returned. The assignment of each of these ids is unchanged by this, since it depends only on the
+        subhalos that contain it and on their full bound counts.
+    keep_state: also return each considered subhalo's bound_state (for subhalo circular-orbit tables).
+
+    Returns a dict: ids, x (host-centric), E (binding energy to the owning subhalo, bound_state's last pass), owner
+    (subhalo index), one row per assigned particle sorted by id; n_bound (n_halo,) bound particles per subhalo
+    (0 if not considered); state {i: bound_state dict} if keep_state.
+    '''
+    n_halo = rs.shape[0]
+    n_bound = np.zeros(n_halo, dtype=int)
+    state = {}
+    ids, xs, Es, owner = [], [], [], []
+    for i in range(1, n_halo):
+        if not (rs['ok'][i, snapshot] and 0 <= first_infall[i] <= snapshot):
+            continue
+        p = p_all[i]
+        ok = p['ok']
+        if np.sum(ok) < n_min:
+            continue
+        if only_ids is not None and not np.any(np.isin(p['id'][ok], only_ids)):
+            continue
+        st = bound_state(p['x'][ok], p['v'][ok], rs['x'][i, snapshot], rs['v'][i, snapshot], params)
+        b = st['ok']
+        if np.sum(b) < n_min:
+            continue
+        n_bound[i] = np.sum(b)
+        if keep_state:
+            state[i] = st
+        sel = b if only_ids is None else (b & np.isin(p['id'][ok], only_ids))
+        ids.append(p['id'][ok][sel])
+        xs.append(p['x'][ok][sel])
+        Es.append(st['E'][sel])
+        owner.append(np.full(np.sum(sel), i))
+
+    out = dict(ids=np.array([], dtype=np.int64), x=np.zeros((0, 3)), E=np.array([]), owner=np.array([], dtype=int),
+               n_bound=n_bound)
+    if keep_state:
+        out['state'] = state
+    if not ids:
+        return out
+    ids, xs, Es, owner = np.concatenate(ids), np.concatenate(xs), np.concatenate(Es), np.concatenate(owner)
+    # a particle bound to several subhalos goes to the one with the fewest bound particles
+    order = np.lexsort((owner, n_bound[owner], ids))
+    ids, xs, Es, owner = ids[order], xs[order], Es[order], owner[order]
+    first = np.ones(len(ids), dtype=bool)
+    first[1:] = ids[1:] != ids[:-1]
+    out.update(ids=ids[first], x=xs[first], E=Es[first], owner=owner[first])
+    return out
+
+
+def circular_table_from_particles(r, U, E, ok, mp, r_target, spacing='log', k_density=32):
+    '''
+    Circular-orbit table of a spherical particle potential, as in SymphonyPotential.circular_energy_radius (which
+    calls this for the host): the bound particle (ok, E < 0, r > 0) nearest each target radius (each used once) is
+    a table point at its radius r_s, with
+        M = mp x (ok particles inside r_s),  4 pi r_s^2 rho = dM/dr from the k_density ok particles on either side,
+        lambda_t = G M / r_s^3,  lambda_r = 4 pi G rho - 2 G M / r_s^3,  K_circ = G M / (2 r_s),
+        E_circ = U(particle) + K_circ,  tidal_strength = max(|lambda_r|, |lambda_t|) in Gyr^-2.
+    r: radii about the centre (physical kpc); U, E: potential and energy (km^2/s^2) of each particle in one
+    potential; ok: the particles whose mass made U.
+
+    Returns a dict of (n_sel,) arrays (n_sel <= len(r_target)): particle (index into r), r, M_enc, U, E, K_circ,
+    E_circ, lambda_r, lambda_t, tidal_strength; None if there is no bound particle.
+    '''
+    G = agama.G
+    bound_idx = np.where(ok & (E < 0) & (r > 0))[0]
+    if len(bound_idx) == 0:
+        return None
+    bound_idx = bound_idx[np.argsort(r[bound_idx])]
+    r_b = r[bound_idx]
+    coord = np.log10 if spacing == 'log' else (lambda a: a)
+    if len(r_b) > 1:
+        j = np.clip(np.searchsorted(coord(r_b), coord(r_target)), 1, len(r_b) - 1)
+        j = np.where(np.abs(coord(r_b[j - 1]) - coord(r_target)) <= np.abs(coord(r_b[j]) - coord(r_target)), j - 1, j)
+    else:
+        j = np.zeros(len(r_target), dtype=int)
+    sel = bound_idx[np.unique(j)]
+
+    # enclosed mass and local density from the ok particles, as seen by profile_info
+    r_valid = np.sort(r[ok])
+    r_s = r[sel]
+    n_enc = np.searchsorted(r_valid, r_s)
+    M = n_enc * mp
+    lo = np.clip(n_enc - k_density, 0, len(r_valid) - 1)
+    hi = np.clip(n_enc + k_density, 0, len(r_valid) - 1)
+    dMdr = (hi - lo) * mp / (r_valid[hi] - r_valid[lo])
+    rho = dMdr / (4 * np.pi * r_s**2)
+
+    lam_t = G * M / r_s**3
+    lam_r = 4 * np.pi * G * rho - 2 * G * M / r_s**3
+    K_circ = G * M / (2 * r_s)
+    # (km/s/kpc)^2 -> Gyr^-2, as in GChords.compute_cluster_tidal_field
+    return dict(particle=sel, r=r_s, M_enc=M, U=U[sel], E=E[sel], K_circ=K_circ, E_circ=U[sel] + K_circ,
+                lambda_r=lam_r, lambda_t=lam_t,
+                tidal_strength=np.maximum(np.abs(lam_r), np.abs(lam_t)) * 1.0459401725324529)
 
 
 def get_bounded_particles(q, p, subhalo_pos, subhalo_vel, params):
