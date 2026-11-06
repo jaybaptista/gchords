@@ -430,7 +430,8 @@ class GChords(object):
                 if batch:
                     x_all = np.concatenate([b[2] for b in batch])
                     t_all = np.concatenate([b[1] for b in batch])
-                    st_all = np.atleast_1d(potential.tidal_strength(x_all, t=t_all / 0.97779222)) * 1.0459401725324529
+                    # t_all is already in Agama time units (age / 0.97779222), the units of potential.ini's timestamps
+                    st_all = np.atleast_1d(potential.tidal_strength(x_all, t=t_all)) * 1.0459401725324529
                     off = 0
                     for k, t_sample, x_sample in batch:
                         st_sample = st_all[off:off + len(t_sample)]
@@ -464,6 +465,10 @@ class GChords(object):
             time=np.array(_t, dtype=object),
             integrated_tidal_field=_int_st,
             particle_index=self.particle_indices,
+            # marks files written after the 2026-11-06 fix: the potential is evaluated at the sample times in Agama
+            # units. Older files evaluated it at time / 0.97779222 (~2.3% late), which misplaces moving subhalo
+            # components relative to their clusters.
+            potential_time_fixed=True,
         )
 
     def set_spherical_profile(self, sph):
