@@ -814,7 +814,16 @@ class GChords(object):
         self.particle_tags["evolved_mass"] = np.zeros(len(self.particle_tags))
 
         if integrated:
-            st = tidal_data["integrated_tidal_field"]
+            # integrated_tidal_field has one entry per particle track (as tidal_field/time do), while particle_tags
+            # has one row per cluster and several clusters can share a tagged particle: map tracks onto clusters.
+            # (Before 2026-11-15 the per-track array was passed as is, which raised a shape mismatch or, if the
+            # lengths happened to match, silently gave clusters the wrong tidal histories.)
+            st_track = np.asarray(tidal_data["integrated_tidal_field"], dtype=float)
+            pos_of = np.array([self.index_to_pos[p] for p in self.particle_tags["particle_index"].values], dtype=int)
+            if len(st_track) <= (pos_of.max() if len(pos_of) else -1):
+                raise ValueError(f"integrated_tidal_field has {len(st_track)} tracks but particle_tags refers to "
+                                 f"track {pos_of.max()}; tidal_data does not match these particle tracks.")
+            st = st_track[pos_of]
             self.particle_tags["evolved_mass"] = mass_loss_model.evolve_mass(initial_mass=self.particle_tags["gc_mass"].values, time=0.0, tidal_strength=st, integrated=True)
         elif n_workers > 1:
             t = tidal_data["time"]
