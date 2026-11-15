@@ -55,6 +55,76 @@ def _circular_table(r_tab, Ec_tab, ts_tab, fit=None, n_inner=200, r_inner_min=1e
     return r, Ec, ts, r_conv, ptype
 
 
+def circular_radius_samples(tidal_data, circular_tidal_data, write_dir=None):
+    '''
+    The circular-orbit radius R_c(E, t) and its tidal strength on every orbit sample of compute_cluster_tidal_field
+    (100 per snapshot), i.e. what CircularOrbitMassLossModel uses along each orbit. compute_cluster_circular_tidal_field
+    (or its subhalo variant) gives R_c only at snapshots; here it is interpolated onto each track's sample times
+    the same way CircularOrbitMassLossModel.omega_tilde interpolates the tidal strength: linearly in log, in
+    Agama time, over the track's finite snapshot values, clamped to the first / last one outside them.
+
+    tidal_data: compute_cluster_tidal_field's output (dict or npz; uses time, particle_index).
+    circular_tidal_data: compute_cluster_circular_tidal_field's or compute_cluster_subhalo_circular_tidal_field's
+        output (dict or npz path). For the subhalo variant R_c is about
+        the subhalo centre at snapshots it owns, so the interpolation is across a change of origin between an
+        owned and an unowned snapshot (as it is for the tidal strength in the mass-loss model); 'owner' on the
+        samples says which applies.
+
+    One entry per particle track, in tidal_data's particle_index order (clusters sharing a star particle share
+    a track; map a cluster with index_to_pos[particle_index]). Saves and returns a dict of object arrays
+    (n_tracked,), each entry aligned with tidal_data['time'][k] (the sample times, Agama units, which are not
+    copied here; empty for an untracked particle):
+        r_circ                 R_c on the samples (kpc)
+        tidal_strength_circ    tidal strength at R_c on the samples (Gyr^-2)
+        snapshot               the snapshot at or before each sample (index into the circular arrays)
+        owner                  (subhalo variant only) owner at that snapshot (0 = host)
+    plus particle_index, and n_no_circular: tracks with no finite circular value (all NaN on their samples).
+    '''
+    circ = circular_tidal_data
+    if isinstance(circ, (str, os.PathLike)):
+        circ = dict(np.load(circ))
+    p_tid = np.asarray(tidal_data["particle_index"])
+    if not np.array_equal(np.asarray(circ["particle_index"]), p_tid):
+        raise ValueError("circular_tidal_data and tidal_data list different particles.")
+    t_snap = np.asarray(circ["time"], dtype=float)
+    r_c = np.asarray(circ["r_circ"], dtype=float)
+    ts_c = np.asarray(circ["tidal_strength_circ"], dtype=float)
+    owner = np.asarray(circ["owner"]) if "owner" in circ else None
+
+    n = len(p_tid)
+    out_r, out_ts, out_s = ([None] * n for _ in range(3))
+    out_o = [None] * n if owner is not None else None
+    n_no_circ = 0
+    for k in range(n):
+        t = tidal_data["time"][k]
+        t = np.asarray([] if t is None or (len(t) and t[0] is None) else t, dtype=float)
+        snap = np.clip(np.searchsorted(t_snap, t, side='right') - 1, 0, len(t_snap) - 1)
+        out_s[k] = snap.astype(np.int16)
+        if out_o is not None:
+            out_o[k] = owner[snap, k].astype(np.int32)
+        ok = np.isfinite(r_c[:, k]) & (r_c[:, k] > 0) & np.isfinite(ts_c[:, k]) & (ts_c[:, k] > 0)
+        if not ok.any():
+            n_no_circ += int(len(t) > 0)
+            out_r[k] = np.full(len(t), np.nan)
+            out_ts[k] = np.full(len(t), np.nan)
+            continue
+        out_r[k] = np.exp(np.interp(t, t_snap[ok], np.log(r_c[ok, k])))
+        out_ts[k] = np.exp(np.interp(t, t_snap[ok], np.log(ts_c[ok, k])))
+
+    def obj(a):
+        arr = np.empty(n, dtype=object)
+        arr[:] = a
+        return arr
+
+    out = dict(r_circ=obj(out_r), tidal_strength_circ=obj(out_ts), snapshot=obj(out_s),
+               particle_index=p_tid, n_no_circular=n_no_circ)
+    if out_o is not None:
+        out["owner"] = obj(out_o)
+    if write_dir is not None:
+        np.savez_compressed(write_dir, **out)
+    return out
+
+
 class GChords(object):
     def __init__(
         self, interface, gc_halo_model, age_model=None, feh_model=None, **kwargs
@@ -789,76 +859,12 @@ class GChords(object):
 
     def compute_cluster_circular_radius_samples(self, tidal_data, circular_tidal_data=None,
                                                 write_dir='circular_radius_samples.npz'):
-        '''
-        The circular-orbit radius R_c(E, t) and its tidal strength on every orbit sample of compute_cluster_tidal_field
-        (100 per snapshot), i.e. what CircularOrbitMassLossModel uses along each orbit. compute_cluster_circular_tidal_field
-        (or its subhalo variant) gives R_c only at snapshots; here it is interpolated onto each track's sample times
-        the same way CircularOrbitMassLossModel.omega_tilde interpolates the tidal strength: linearly in log, in
-        Agama time, over the track's finite snapshot values, clamped to the first / last one outside them.
-
-        tidal_data: compute_cluster_tidal_field's output (dict or npz; uses time, particle_index).
-        circular_tidal_data: compute_cluster_circular_tidal_field's or compute_cluster_subhalo_circular_tidal_field's
-            output (dict or npz path); defaults to self.circular_tidal_field. For the subhalo variant R_c is about
-            the subhalo centre at snapshots it owns, so the interpolation is across a change of origin between an
-            owned and an unowned snapshot (as it is for the tidal strength in the mass-loss model); 'owner' on the
-            samples says which applies.
-
-        One entry per particle track, in tidal_data's particle_index order (clusters sharing a star particle share
-        a track; map a cluster with index_to_pos[particle_index]). Saves and returns a dict of object arrays
-        (n_tracked,), each entry aligned with tidal_data['time'][k] (empty for an untracked particle):
-            time                   sample times (Agama units), a copy of tidal_data['time']
-            r_circ                 R_c on the samples (kpc)
-            tidal_strength_circ    tidal strength at R_c on the samples (Gyr^-2)
-            snapshot               the snapshot at or before each sample (index into the circular arrays)
-            owner                  (subhalo variant only) owner at that snapshot (0 = host)
-        plus particle_index, and n_no_circular: tracks with no finite circular value (all NaN on their samples).
-        '''
+        '''circular_radius_samples (module function), with circular_tidal_data defaulting to
+        self.circular_tidal_field: R_c(E, t) and its tidal strength on every orbit sample of tidal_data.'''
         circ = circular_tidal_data if circular_tidal_data is not None else self.circular_tidal_field
         if circ is None:
             raise ValueError("No circular tidal field: run compute_cluster_circular_tidal_field() first.")
-        if isinstance(circ, (str, os.PathLike)):
-            circ = dict(np.load(circ))
-        p_tid = np.asarray(tidal_data["particle_index"])
-        if not np.array_equal(np.asarray(circ["particle_index"]), p_tid):
-            raise ValueError("circular_tidal_data and tidal_data list different particles.")
-        t_snap = np.asarray(circ["time"], dtype=float)
-        r_c = np.asarray(circ["r_circ"], dtype=float)
-        ts_c = np.asarray(circ["tidal_strength_circ"], dtype=float)
-        owner = np.asarray(circ["owner"]) if "owner" in circ else None
-
-        n = len(p_tid)
-        out_t, out_r, out_ts, out_s = ([None] * n for _ in range(4))
-        out_o = [None] * n if owner is not None else None
-        n_no_circ = 0
-        for k in range(n):
-            t = tidal_data["time"][k]
-            t = np.asarray([] if t is None or (len(t) and t[0] is None) else t, dtype=float)
-            out_t[k] = t
-            snap = np.clip(np.searchsorted(t_snap, t, side='right') - 1, 0, len(t_snap) - 1)
-            out_s[k] = snap.astype(np.int16)
-            if out_o is not None:
-                out_o[k] = owner[snap, k].astype(np.int32)
-            ok = np.isfinite(r_c[:, k]) & (r_c[:, k] > 0) & np.isfinite(ts_c[:, k]) & (ts_c[:, k] > 0)
-            if not ok.any():
-                n_no_circ += int(len(t) > 0)
-                out_r[k] = np.full(len(t), np.nan)
-                out_ts[k] = np.full(len(t), np.nan)
-                continue
-            out_r[k] = np.exp(np.interp(t, t_snap[ok], np.log(r_c[ok, k])))
-            out_ts[k] = np.exp(np.interp(t, t_snap[ok], np.log(ts_c[ok, k])))
-
-        def obj(a):
-            arr = np.empty(n, dtype=object)
-            arr[:] = a
-            return arr
-
-        out = dict(time=obj(out_t), r_circ=obj(out_r), tidal_strength_circ=obj(out_ts), snapshot=obj(out_s),
-                   particle_index=p_tid, n_no_circular=n_no_circ)
-        if out_o is not None:
-            out["owner"] = obj(out_o)
-        if write_dir is not None:
-            np.savez_compressed(write_dir, **out)
-        return out
+        return circular_radius_samples(tidal_data, circ, write_dir=write_dir)
 
     def compute_cluster_masses(self, tidal_data, mass_loss_model, write_dir='particles_evolved.csv', integrated=False,
                                circular_tidal_data=None, n_workers=1):
