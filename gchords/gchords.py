@@ -32,7 +32,8 @@ def _circular_table(r_tab, Ec_tab, ts_tab, fit=None, n_inner=200, r_inner_min=1e
     strength at r <= r_conv. None if fewer than 2 usable table points.
     '''
     r_tab, Ec_tab, ts_tab = (np.asarray(a, dtype=float) for a in (r_tab, Ec_tab, ts_tab))
-    good = np.isfinite(r_tab) & np.isfinite(Ec_tab) & np.isfinite(ts_tab) & (r_tab > 0) & (ts_tab > 0)
+    # ts = 0 (compressive) radii are kept: dropping them would also drop their E_circ from the table
+    good = np.isfinite(r_tab) & np.isfinite(Ec_tab) & np.isfinite(ts_tab) & (r_tab > 0) & (ts_tab >= 0)
     if np.sum(good) < 2:
         return None
     order = np.argsort(r_tab[good])
@@ -60,7 +61,8 @@ def circular_radius_samples(tidal_data, circular_tidal_data, write_dir=None):
     The circular-orbit radius R_c(E, t) and its tidal strength on every orbit sample of compute_cluster_tidal_field
     (100 per snapshot), i.e. what CircularOrbitMassLossModel uses along each orbit. compute_cluster_circular_tidal_field
     (or its subhalo variant) gives R_c only at snapshots; here it is interpolated onto each track's sample times
-    the same way CircularOrbitMassLossModel.omega_tilde interpolates the tidal strength: linearly in log, in
+    the same way CircularOrbitMassLossModel.omega_tilde interpolates the tidal strength: linearly in log (linearly
+    in the strength next to a zero; potential.interp_log_or_linear), in
     Agama time, over the track's finite snapshot values, clamped to the first / last one outside them.
 
     tidal_data: compute_cluster_tidal_field's output (dict or npz; uses time, particle_index).
@@ -102,14 +104,14 @@ def circular_radius_samples(tidal_data, circular_tidal_data, write_dir=None):
         out_s[k] = snap.astype(np.int16)
         if out_o is not None:
             out_o[k] = owner[snap, k].astype(np.int32)
-        ok = np.isfinite(r_c[:, k]) & (r_c[:, k] > 0) & np.isfinite(ts_c[:, k]) & (ts_c[:, k] > 0)
+        ok = np.isfinite(r_c[:, k]) & (r_c[:, k] > 0) & np.isfinite(ts_c[:, k]) & (ts_c[:, k] >= 0)
         if not ok.any():
             n_no_circ += int(len(t) > 0)
             out_r[k] = np.full(len(t), np.nan)
             out_ts[k] = np.full(len(t), np.nan)
             continue
         out_r[k] = np.exp(np.interp(t, t_snap[ok], np.log(r_c[ok, k])))
-        out_ts[k] = np.exp(np.interp(t, t_snap[ok], np.log(ts_c[ok, k])))
+        out_ts[k] = potential.interp_log_or_linear(t, t_snap[ok], ts_c[ok, k])
 
     def obj(a):
         arr = np.empty(n, dtype=object)
@@ -120,6 +122,9 @@ def circular_radius_samples(tidal_data, circular_tidal_data, write_dir=None):
                particle_index=p_tid, n_no_circular=n_no_circ)
     if out_o is not None:
         out["owner"] = obj(out_o)
+    # the tidal-strength convention is that of the circular input (True: 2026-11-15 extensive strength)
+    out["tidal_strength_extensive"] = bool("tidal_strength_extensive" in circular_tidal_data
+                                           and np.all(circular_tidal_data["tidal_strength_extensive"]))
     if write_dir is not None:
         np.savez_compressed(write_dir, **out)
     return out
@@ -587,6 +592,9 @@ class GChords(object):
             # units. Older files evaluated it at time / 0.97779222 (~2.3% late), which misplaces moving subhalo
             # components relative to their clusters.
             potential_time_fixed=True,
+            # marks files written after the 2026-11-15 change: tidal_field is the largest extensive eigenvalue
+            # (0 where compressive; AgamaPotential.tidal_strength). Older files hold max|eig|.
+            tidal_strength_extensive=True,
         )
 
     def set_spherical_profile(self, sph):
@@ -620,8 +628,10 @@ class GChords(object):
             return None
         j = j[0]
         fit = _profile_fit(self.spherical_profile, 0, snapshot) if use_profile else None
-        return _circular_table(self.circEr["r"][j], self.circEr["E_circ"][j], self.circEr["tidal_strength"][j],
-                               fit, n_inner, r_inner_min)
+        # the strength is recomputed from lambda_r, so files written before the 2026-11-15 change (which stored
+        # max(|lambda_r|, |lambda_t|) as tidal_strength) give the extensive strength too
+        ts = potential.spherical_extensive_strength(self.circEr["lambda_r"][j])
+        return _circular_table(self.circEr["r"][j], self.circEr["E_circ"][j], ts, fit, n_inner, r_inner_min)
 
     def compute_cluster_circular_tidal_field(self, write_dir='circular_tidal_field.npz', use_profile=True,
                                              n_inner=200, r_inner_min=1e-4):
@@ -670,14 +680,15 @@ class GChords(object):
             r, Ec, ts, r_conv, ptype = table
             log_rc = np.interp(E[snapshot, rows], Ec, np.log(r))
             r_circ[snapshot, rows] = np.exp(log_rc)
-            ts_circ[snapshot, rows] = np.exp(np.interp(log_rc, np.log(r), np.log(ts)))
+            ts_circ[snapshot, rows] = potential.interp_log_or_linear(log_rc, np.log(r), ts)
             r_conv_snap[snapshot], ptype_snap[snapshot] = r_conv, ptype
             if np.isfinite(r_conv):
                 inside[snapshot, rows] = r_circ[snapshot, rows] <= r_conv
 
         time = self.interface.cosmology.age(1 / self.interface.scale_factors - 1) / 0.97779222
         out = dict(r_circ=r_circ, tidal_strength_circ=ts_circ, inside_r_conv=inside, r_conv=r_conv_snap,
-                   host_profile_type=ptype_snap, time=time, particle_index=self.particle_indices)
+                   host_profile_type=ptype_snap, time=time, particle_index=self.particle_indices,
+                   tidal_strength_extensive=True)   # 2026-11-15: potential.spherical_extensive_strength
         np.savez_compressed(write_dir, **out)
         self.circular_tidal_field = out
         return out
@@ -738,6 +749,9 @@ class GChords(object):
             raise ValueError("No host circular tidal field: run compute_cluster_circular_tidal_field() first.")
         if isinstance(host, (str, os.PathLike)):
             host = dict(np.load(host))
+        if not ("tidal_strength_extensive" in host and np.all(host["tidal_strength_extensive"])):
+            raise ValueError("host_circular predates the 2026-11-15 extensive tidal strength (it used max(|lambda_r|, "
+                             "|lambda_t|)); recompute it with compute_cluster_circular_tidal_field() first.")
         if not np.array_equal(np.asarray(host["particle_index"]), self.particle_indices):
             raise ValueError("host_circular lists different particles than the particle tracks.")
         if use_profile and self.spherical_profile is None:
@@ -806,7 +820,7 @@ class GChords(object):
                 res['owner'][m] = i
                 res['E'][m] = E
                 res['rc'][m] = np.exp(log_rc)
-                res['ts'][m] = np.exp(np.interp(log_rc, np.log(r), np.log(ts)))
+                res['ts'][m] = potential.interp_log_or_linear(log_rc, np.log(r), ts)
                 res['inside'][m] = np.isfinite(r_conv) & (res['rc'][m] <= r_conv)
                 res['clamped'][m] = (E < Ec[0]) | (E > Ec[-1])
             return res
@@ -853,6 +867,7 @@ class GChords(object):
               f"after stripping ({out['n_recaptured_cells']} cells"
               f"{', kept in the host' if irreversible else ''}); {n_no_pot} cells bound to a subhalo without a "
               f"potential component.")
+        out['tidal_strength_extensive'] = True
         np.savez_compressed(write_dir, **out)
         self.circular_tidal_field = out
         return out

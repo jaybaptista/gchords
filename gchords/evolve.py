@@ -1,6 +1,7 @@
 from abc import ABC, abstractmethod
 import numpy as np
 import agama
+from gchords.potential import interp_log_or_linear
 from scipy.integrate import solve_ivp
 from scipy.interpolate import PchipInterpolator
 
@@ -262,12 +263,17 @@ class CircularOrbitMassLossModel(MassLossModel):
         lam = np.clip(np.asarray(tidal_strength, dtype=float), 0.0, None)
         t_c = np.asarray(circular_time, dtype=float)
         lam_c = np.asarray(circular_tidal_strength, dtype=float)
-        ok = np.isfinite(t_c) & np.isfinite(lam_c) & (lam_c > 0)
+        ok = np.isfinite(t_c) & np.isfinite(lam_c) & (lam_c >= 0)
         if not np.any(ok):
             # no circular-orbit information (e.g. no circular table at these snapshots): fall back to omega
             return np.sqrt(lam)
-        lam_c = np.exp(np.interp(time, t_c[ok], np.log(lam_c[ok])))
-        return self.relaxation_model.omega_tilde(np.sqrt(lam), np.sqrt(lam_c))
+        lam_c = interp_log_or_linear(time, t_c[ok], lam_c[ok])
+        # omega_tilde = omega_circ^(1-k) omega^k diverges for k > 1 as omega_circ -> 0; where either field is
+        # compressive (strength 0) there is no mass loss, as in CircularOrbitRelaxationMassLossModel.mass_loss_rate
+        g = np.zeros_like(lam)
+        act = (lam > 0) & (lam_c > 0)
+        g[act] = self.relaxation_model.omega_tilde(np.sqrt(lam[act]), np.sqrt(lam_c[act]))
+        return g
 
     def evolve_mass(self, initial_mass, time, tidal_strength, integrated=False, circular_time=None,
                     circular_tidal_strength=None):

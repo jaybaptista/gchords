@@ -114,11 +114,43 @@ def nfw_mass(r, Rs, logScaleDensity):
 def nfw_potential(r, Rs, logScaleDensity):
     return -16 * np.pi * agama.G * 10**logScaleDensity * Rs**3 * np.log1p(r / Rs) / r
 
+def spherical_extensive_strength(lam_r):
+    '''
+    Tidal strength (Gyr^-2) of a spherical potential from its radial Hessian eigenvalue lam_r = d2U/dr2 =
+    4 pi G rho - 2 G M / r^3 ((km/s/kpc)^2). The tidal tensor is minus the Hessian: its radial eigenvalue
+    2 G M / r^3 - 4 pi G rho is extensive where positive, and the tangential one, -G M / r^3, is always compressive.
+    So the strength is max(-lam_r, 0), the spherical case of AgamaPotential.tidal_strength. It is 0 where
+    rho > 2/3 of the mean enclosed density (for a power law, a log slope shallower than -1), e.g. inside an Einasto
+    core (r <~ 0.03 r_s for alpha = 0.18); an NFW stays positive but -> 0 at its centre. Before
+    2026-11-15 it was max(|lam_r|, |lam_t|), which inside ~2.5 r_s of an NFW was the compressive G M / r^3.
+    '''
+    return np.maximum(-np.asarray(lam_r, dtype=float), 0.0) * 1.0459401725324529
+
+def interp_log_or_linear(x, xp, fp):
+    '''
+    np.interp(x, xp, fp) of a non-negative fp, done in log(fp) between two positive nodes (as the circular-orbit
+    code always did) and linearly in fp where a bracketing node is 0, so zero tidal strengths (compressive fields)
+    interpolate to 0 instead of giving log(0). Outside [xp[0], xp[-1]] it clamps to the end value, like np.interp.
+    For an all-positive fp it is exactly np.exp(np.interp(x, xp, np.log(fp))).
+    '''
+    x, xp, fp = (np.asarray(a, dtype=float) for a in (x, xp, fp))
+    pos = fp > 0
+    if pos.all():
+        return np.exp(np.interp(x, xp, np.log(fp)))
+    if len(xp) == 1:
+        return np.full(x.shape, fp[0])
+    lg = np.exp(np.interp(x, xp, np.log(np.where(pos, fp, 1.0))))
+    lin = np.interp(x, xp, fp)
+    j = np.clip(np.searchsorted(xp, x, side='right'), 1, len(xp) - 1)
+    both = np.where(x <= xp[0], pos[0], np.where(x >= xp[-1], pos[-1], pos[j - 1] & pos[j]))
+    return np.where(both, lg, lin)
+
 def profile_circular(r, params, profile_type):
     '''
     Circular-orbit energy E_circ(r) = Phi(r) + G M(<r) / (2 r) (km^2/s^2, Phi -> 0 at infinity) and tidal strength
-    max(|4 pi G rho - 2 G M / r^3|, G M / r^3) in Gyr^-2 -- the same definitions as
-    SymphonyPotential.circular_energy_radius -- of a spherical_profile fit (PROFILE_EINASTO or PROFILE_NFW).
+    spherical_extensive_strength(4 pi G rho - 2 G M / r^3) = max(2 G M / r^3 - 4 pi G rho, 0) in Gyr^-2 -- the same
+    definitions as SymphonyPotential.circular_energy_radius -- of a spherical_profile fit (PROFILE_EINASTO or
+    PROFILE_NFW).
     '''
     r = np.asarray(r, dtype=float)
     alpha, Rs, log_rho = params
@@ -130,9 +162,8 @@ def profile_circular(r, params, profile_type):
     else:
         raise ValueError(f"profile_type must be PROFILE_EINASTO or PROFILE_NFW, got {profile_type}.")
     G = agama.G
-    lam_t = G * M / r**3
     lam_r = 4 * np.pi * G * rho - 2 * G * M / r**3
-    return phi + G * M / (2 * r), np.maximum(np.abs(lam_r), np.abs(lam_t)) * 1.0459401725324529
+    return phi + G * M / (2 * r), spherical_extensive_strength(lam_r)
 
 def fit_einasto(r, mp, rvir, r_conv, bins=50, p0=(0.18, 10, 5), bounds=((0.175, 0.01, 1.0), (0.185, 50., 10.)),
                 maxfev=1000, binning='equal_count', min_bin_count=20):
@@ -432,28 +463,31 @@ class AgamaPotential(Potential):
     
     def tidal_strength(self, x, t=0.0):
         '''
-        Largest absolute eigenvalue of the tidal tensor at each point. A point where agama returns a non-finite
-        tensor (seen for a Symphony host multipole at r ~ 0.03 from its centre) gets NaN instead of raising, so
-        callers can decide how to fill it; see compute_cluster_tidal_field.
-        '''
-        tidal_tensor = self.tidal_tensor(x, t)
-        if tidal_tensor.ndim == 3:
-            if (tidal_tensor.shape[0] == 3) and (tidal_tensor.shape[1] == 3):
-                tidal_tensor = np.moveaxis(tidal_tensor, -1, 0)
-            finite = np.isfinite(tidal_tensor).all(axis=(1, 2))
-            strength = np.full(len(tidal_tensor), np.nan)
-            if finite.any():
-                strength[finite] = np.max(np.abs(np.linalg.eigvals(tidal_tensor[finite])), axis=1)
+        Largest extensive eigenvalue of the tidal field at each point, or 0 where the field is compressive in every
+        direction.
 
-            if strength.shape[0] == 1:
-                return strength[0]
-            else:
-                return strength
-        else:
-            if not np.isfinite(tidal_tensor).all():
-                return np.nan
-            eigenvalues = np.linalg.eigvals(tidal_tensor)
-            return np.max(np.abs(eigenvalues))
+        tidal_tensor returns agama's der=True output, the tidal tensor T = -d2Phi/dx_i dx_j (agama: "acceleration
+        derivatives"). An extensive (stretching) direction is a positive eigenvalue of T (point mass: +2GM/r^3
+        radially, -GM/r^3 in the two compressive tangential directions). The strength is max(max eig(T), 0).
+
+        Before 2026-11-15 it was max|eig(T)|. That also counted compressive eigenvalues as tidal strength: in an NFW
+        host inside ~2.5 r_s the compressive tangential eigenvalue -GM/r^3 is larger in magnitude than the extensive
+        radial one, 2GM/r^3 - 4 pi G rho, so the stored value was GM/r^3 there. And a field compressive in every
+        direction (a cored density, T = -4 pi G rho / 3 * I) still drove mass loss, so the mass-loss models'
+        alpha <= 0 check never applied. Files written since carry tidal_strength_extensive=True.
+
+        A point where agama returns a non-finite tensor (seen for a Symphony host multipole at r ~ 0.03 from its
+        centre) gets NaN instead of raising, so callers can decide how to fill it; see compute_cluster_tidal_field.
+        '''
+        T = self.tidal_tensor(x, t)
+        single = T.ndim == 2
+        T = T.reshape(-1, 3, 3)   # tidal_tensor returns (N, 3, 3), or (3, 3) for one point
+        finite = np.isfinite(T).all(axis=(1, 2))
+        strength = np.full(len(T), np.nan)
+        if finite.any():
+            # T is symmetric: eigvalsh gives real eigenvalues in ascending order, so [:, -1] is the largest
+            strength[finite] = np.maximum(np.linalg.eigvalsh(T[finite])[:, -1], 0.0)
+        return strength[0] if single or len(strength) == 1 else strength
 
 class SymphonyPotential(AgamaPotential):
     def check_potential_exists(self):
@@ -620,8 +654,10 @@ class SymphonyPotential(AgamaPotential):
             lambda_t = (1/r) dU/dr = G M / r**3                  (tangential, twice)
             lambda_r = d2U/dr2    = 4 pi G rho - 2 G M / r**3    (radial)
         with M(<r) from all valid host particles and 4 pi r**2 rho = dM/dr estimated from the k_density valid
-        particles on either side in radius. The tidal strength is max(|lambda_r|, |lambda_t|) in Gyr^-2, the same
-        definition and units as AgamaPotential.tidal_strength * 1.0459401725324529 in compute_cluster_tidal_field.
+        particles on either side in radius. The tidal strength is max(-lambda_r, 0) in Gyr^-2
+        (spherical_extensive_strength; lambda_t is always compressive), the same definition and units as
+        AgamaPotential.tidal_strength * 1.0459401725324529 in compute_cluster_tidal_field. Before 2026-11-15 it was
+        max(|lambda_r|, |lambda_t|); files written since carry tidal_strength_extensive=True.
         K_circ = v_c**2 / 2 = G M / (2 r). Snapshots with fewer than min_particles valid particles are NaN.
         Energies are in km^2/s^2, radii in physical kpc.
 
@@ -677,7 +713,8 @@ class SymphonyPotential(AgamaPotential):
                 out[key][i, row] = tab[key]
 
         out.update(snapshots=snapshots, scale_factor=self.interface.scale_factors[snapshots],
-                   time=self._agama_times()[snapshots], r_target=r_target)
+                   time=self._agama_times()[snapshots], r_target=r_target,
+                   tidal_strength_extensive=True)   # 2026-11-15 convention, see spherical_extensive_strength
         np.savez_compressed(path, **out)
         return out
 
@@ -1094,7 +1131,7 @@ def circular_table_from_particles(r, U, E, ok, mp, r_target, spacing='log', k_de
     a table point at its radius r_s, with
         M = mp x (ok particles inside r_s),  4 pi r_s^2 rho = dM/dr from the k_density ok particles on either side,
         lambda_t = G M / r_s^3,  lambda_r = 4 pi G rho - 2 G M / r_s^3,  K_circ = G M / (2 r_s),
-        E_circ = U(particle) + K_circ,  tidal_strength = max(|lambda_r|, |lambda_t|) in Gyr^-2.
+        E_circ = U(particle) + K_circ,  tidal_strength = max(-lambda_r, 0) in Gyr^-2 (spherical_extensive_strength).
     r: radii about the centre (physical kpc); U, E: potential and energy (km^2/s^2) of each particle in one
     potential; ok: the particles whose mass made U.
 
@@ -1131,7 +1168,7 @@ def circular_table_from_particles(r, U, E, ok, mp, r_target, spacing='log', k_de
     # (km/s/kpc)^2 -> Gyr^-2, as in GChords.compute_cluster_tidal_field
     return dict(particle=sel, r=r_s, M_enc=M, U=U[sel], E=E[sel], K_circ=K_circ, E_circ=U[sel] + K_circ,
                 lambda_r=lam_r, lambda_t=lam_t,
-                tidal_strength=np.maximum(np.abs(lam_r), np.abs(lam_t)) * 1.0459401725324529)
+                tidal_strength=spherical_extensive_strength(lam_r))
 
 
 def get_bounded_particles(q, p, subhalo_pos, subhalo_vel, params):
