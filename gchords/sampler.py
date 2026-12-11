@@ -10,6 +10,11 @@ try:
 except ImportError:
     from scipy.integrate import trapz as _trapezoid
 
+try:
+    from scipy.integrate import cumulative_trapezoid
+except ImportError:
+    from scipy.integrate import cumtrapz as cumulative_trapezoid
+
 from scipy.stats import lognorm
 import symlib
 from scipy.stats import norm, truncnorm
@@ -375,6 +380,102 @@ class FlexibleMassLightRatioGCLF(GCLuminosityFunction):
             return masses, luminosities
 
         return masses
+
+
+def _power_integral(p, a, b):
+    if np.isclose(p, -1.0):
+        return np.log(b / a)
+    return (b ** (p + 1) - a ** (p + 1)) / (p + 1)
+
+
+class PowerLawGCMF(GCLuminosityFunction):
+    """
+    Power-law cluster mass function, dN/dM ∝ M^-beta on [m_min, m_max],
+    with an optional Schechter cutoff exp(-M / m_c).
+
+    References
+    ----------
+    Zhang & Fall 1999, ApJ, 527, L81 (beta ≈ 2), arXiv:astro-ph/9911229
+    Portegies Zwart, McMillan & Gieles 2010, ARA&A, 48, 431, arXiv:1002.1961
+    """
+
+    def __init__(
+        self, beta=2.0, m_min=1e4, m_max=1e8, m_c=None, ml_model=None, n_grid=4096, seed=None
+    ):
+        super().__init__(seed=seed)
+        self.beta = beta
+        self.m_min = m_min
+        self.m_max = m_max
+        self.m_c = m_c
+        self.ml_model = ml_model if ml_model is not None else GChordsMassLightRatioModel()
+        self.n_grid = n_grid
+
+        self.set_sampler()
+
+    def var_names(self):
+        return ["beta", "m_min", "m_max", "m_c", "ml_model"]
+
+    def set_halo_mass(self, halo_mass, seed=None):
+        pass
+
+    def set_sampler(self):
+        if self.m_c is None:
+            p = 1.0 - self.beta
+            self.mean_mass = _power_integral(p, self.m_min, self.m_max) / _power_integral(
+                -self.beta, self.m_min, self.m_max
+            )
+            if np.isclose(p, 0.0):
+                self.icdf = lambda u: self.m_min * (self.m_max / self.m_min) ** u
+            else:
+                lo, hi = self.m_min**p, self.m_max**p
+                self.icdf = lambda u: (lo + u * (hi - lo)) ** (1.0 / p)
+            return
+
+        # tabulate the CDF in ln(M), where dN/dlnM ∝ M^(1-beta) exp(-M/m_c)
+        ln_m = np.linspace(np.log(self.m_min), np.log(self.m_max), self.n_grid)
+        m = np.exp(ln_m)
+        dn_dlnm = m ** (1.0 - self.beta) * np.exp(-m / self.m_c)
+        cdf = cumulative_trapezoid(dn_dlnm, ln_m, initial=0.0)
+        norm_const = cdf[-1]
+        cdf /= norm_const
+
+        self.mean_mass = _trapezoid(m * dn_dlnm, ln_m) / norm_const
+        ln_icdf = interp1d(cdf, ln_m)
+        self.icdf = lambda u: np.exp(ln_icdf(u))
+
+    def sample(self, n_draws, return_L=False, **kwargs):
+        u = np.random.uniform(0, 1, size=n_draws)
+        masses = self.icdf(u)
+
+        if return_L:
+            log_ml = self.ml_model.sample(n_draws)
+            luminosities = masses / (10**log_ml)
+            return masses, luminosities
+
+        return masses
+
+
+class SchechterGCMF(PowerLawGCMF):
+    """
+    Schechter cluster mass function, dN/dM ∝ M^-beta exp(-M / m_c) on [m_min, m_max].
+
+    References
+    ----------
+    Schechter 1976, ApJ, 203, 297 (functional form; ADS 1976ApJ...203..297S)
+    Fall & Zhang 2001, ApJ, 561, 751, arXiv:astro-ph/0107298
+    Gieles et al. 2006, A&A, 446, L9 (high-mass truncation), arXiv:astro-ph/0512298
+    Jordán et al. 2007, ApJS, 171, 101, arXiv:astro-ph/0702496
+    """
+
+    def __init__(
+        self, beta=2.0, m_c=1e6, m_min=1e4, m_max=1e8, ml_model=None, n_grid=4096, seed=None
+    ):
+        super().__init__(
+            beta=beta, m_min=m_min, m_max=m_max, m_c=m_c, ml_model=ml_model, n_grid=n_grid, seed=seed
+        )
+
+    def var_names(self):
+        return ["beta", "m_c", "m_min", "m_max", "ml_model"]
 
 
 """
