@@ -1,4 +1,5 @@
 import os
+import json
 import numpy as np
 import pandas as pd
 import symlib
@@ -595,6 +596,8 @@ class GChords(object):
             # marks files written after the 2026-11-15 change: tidal_field is the largest extensive eigenvalue
             # (0 where compressive; AgamaPotential.tidal_strength). Older files hold max|eig|.
             tidal_strength_extensive=True,
+            # the potential's tidal-tensor RegularizationScheme (potential.py), as JSON; 'null' = none
+            regularization=json.dumps(reg.describe() if (reg := getattr(potential, 'regularization', None)) else None),
         )
 
     def set_spherical_profile(self, sph):

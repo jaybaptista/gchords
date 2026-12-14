@@ -252,6 +252,114 @@ def profile_log_density(r, params, profile_type):
     raise ValueError(f"profile_type must be PROFILE_EINASTO or PROFILE_NFW, got {profile_type}.")
 
 # ---------------------------------------------------------------------------------------------------------------------
+# Regularisation schemes: how the tidal tensor of a subhalo potential component is evaluated near its centre.
+# ---------------------------------------------------------------------------------------------------------------------
+
+class RegularizationScheme(ABC):
+    '''
+    How AgamaPotential.tidal_tensor regularises the potential components of a construct_potential_subhalo
+    potential near their centres. It acts only where the tidal tensor is evaluated: the potential files, forces and
+    potential values are untouched, so a scheme can be applied to a potential that was built without one
+    (AgamaPotential.set_regularization).
+
+    With a scheme set, tidal_tensor evaluates the potential component by component. Each subhalo component's
+    tidal tensor at x is taken at c + displace(x - c, t), where c is that component's centre at time t (as agama
+    interpolates subhalos/traj_<i>.txt); the host component (centred on the origin) is regularised the same way
+    about the origin if include_host is True, and evaluated at x otherwise. The sum over components is the tensor.
+    '''
+
+    def __init__(self, include_host=False):
+        self.include_host = include_host
+
+    def setup(self, potential):
+        '''Called by AgamaPotential.set_regularization, to resolve defaults from the potential (e.g. its simulation).'''
+
+    @abstractmethod
+    def displace(self, u, t):
+        '''u: (N, 3) positions relative to the component's centre (physical kpc); t: (N,) agama times.
+        Returns the (N, 3) relative positions at which that component's tidal tensor is evaluated.'''
+
+    @abstractmethod
+    def describe(self):
+        '''dict of the scheme's settings (with 'type'), as regularization_from_spec reads it.'''
+
+
+class SoftRegularization(RegularizationScheme):
+    '''
+    Pushes the evaluation point radially outward from the component's centre by the softening scale eps:
+    (r, theta, phi) -> (r + eps, theta, phi) in the component's frame. The tensor at the centre becomes that at a
+    distance eps instead of diverging; at r >> eps the change is of order eps / r (relative). A point exactly at the
+    centre is moved by eps along +x.
+
+    eps: physical kpc. None (default) uses the simulation's Plummer-equivalent softening in physical units at each
+    evaluation time, eps(t) = eps_comoving / h * a(t) (symlib simulation_parameters 'eps', kpc/h comoving; 0.17 for
+    SymphonyMilkyWay and MWest, i.e. 0.243 kpc physical at z = 0), with a(t) interpolated between the snapshot times;
+    this needs a potential with a symlib interface (SymphonyPotential).
+    '''
+
+    def __init__(self, eps=None, include_host=False):
+        super().__init__(include_host=include_host)
+        if eps is not None and not eps >= 0:
+            raise ValueError(f"eps must be >= 0 (physical kpc) or None, got {eps!r}.")
+        self.eps = eps
+        self._t_snap = self._a_snap = self._eps_comoving_phys = None
+
+    def setup(self, potential):
+        if self.eps is not None:
+            return
+        interface = getattr(potential, 'interface', None)
+        if interface is None or not hasattr(interface, 'params'):
+            raise ValueError("SoftRegularization(eps=None) needs a potential with a symlib interface (simulation "
+                             "softening); pass eps in physical kpc instead.")
+        a = np.asarray(interface.scale_factors, dtype=float)
+        t = agama_times(interface.cosmology, a)
+        order = np.argsort(t)
+        self._t_snap, self._a_snap = t[order], a[order]
+        self._eps_comoving_phys = interface.params['eps'] / interface.params['h100']  # physical kpc at a = 1
+
+    def epsilon(self, t):
+        '''Softening (physical kpc) at agama times t.'''
+        t = np.asarray(t, dtype=float)
+        if self.eps is not None:
+            return np.full(t.shape, float(self.eps))
+        if self._t_snap is None:
+            raise ValueError("SoftRegularization(eps=None) is not set up: attach it with "
+                             "AgamaPotential.set_regularization.")
+        return self._eps_comoving_phys * np.interp(t, self._t_snap, self._a_snap)
+
+    def displace(self, u, t):
+        u = np.atleast_2d(np.asarray(u, dtype=float))
+        eps = np.broadcast_to(self.epsilon(t), (len(u),))
+        r = np.linalg.norm(u, axis=1)
+        out = u.copy()
+        pos = r > 0
+        out[pos] = u[pos] * ((r[pos] + eps[pos]) / r[pos])[:, None]
+        out[~pos] = 0.0
+        out[~pos, 0] = eps[~pos]
+        return out
+
+    def describe(self):
+        return dict(type='soft', eps=self.eps, include_host=self.include_host)
+
+
+REGULARIZATIONS = {'soft': SoftRegularization}
+
+def regularization_from_spec(spec):
+    '''
+    RegularizationScheme from a scheme, a dict such as {'type': 'soft', 'eps': None} ('type' picks the class in
+    REGULARIZATIONS, the other keys are its constructor arguments), or None / False (no regularisation: None).
+    '''
+    if spec is None or spec is False:
+        return None
+    if isinstance(spec, RegularizationScheme):
+        return spec
+    spec = dict(spec)
+    kind = spec.pop('type', None)
+    if kind not in REGULARIZATIONS:
+        raise ValueError(f"regularization type must be one of {sorted(REGULARIZATIONS)}, got {kind!r}.")
+    return REGULARIZATIONS[kind](**spec)
+
+# ---------------------------------------------------------------------------------------------------------------------
 # Subhalo models: how SymphonyPotential.construct_potential_subhalo represents the material bound to each subhalo.
 # ---------------------------------------------------------------------------------------------------------------------
 
@@ -359,15 +467,21 @@ class MultipoleSubhaloModel(SubhaloModel):
     Multipole expansion of order lmax of each subhalo's bound particles (as the host in construct_potential), on a
     radial grid from rmin to max(rmax_rvir * rvir, the outermost bound particle). symmetry defaults to 'spherical'
     for lmax = 0 and 'None' otherwise.
+
+    reg: RegularizationScheme (or its spec dict, e.g. {'type': 'soft'}) applied when the tidal tensor is evaluated;
+    None (default) evaluates the multipoles as they are. It does not change build(): construct_potential_subhalo
+    records it in subhalo_model.json and attaches it to the potential, and SymphonyPotential re-attaches it when it
+    reads that directory (see RegularizationScheme).
     '''
 
-    def __init__(self, lmax=2, min_particles=100, rmin=1e-3, rmax_rvir=1.2, nrad=25, symmetry=None):
+    def __init__(self, lmax=2, min_particles=100, rmin=1e-3, rmax_rvir=1.2, nrad=25, symmetry=None, reg=None):
         super().__init__(min_particles=min_particles)
         self.lmax = lmax
         self.rmin = rmin
         self.rmax_rvir = rmax_rvir
         self.nrad = nrad
         self.symmetry = symmetry if symmetry is not None else ('spherical' if lmax == 0 else 'None')
+        self.reg = regularization_from_spec(reg)
 
     def build(self, x, mp, props):
         rmax = max(self.rmax_rvir * props['rvir'], np.max(np.linalg.norm(x, axis=1)))
@@ -375,8 +489,12 @@ class MultipoleSubhaloModel(SubhaloModel):
                                gridSizeR=self.nrad, particles=(x, mp * np.ones(len(x))))
 
     def describe(self):
-        return dict(type='multipole', lmax=self.lmax, min_particles=self.min_particles, rmin=self.rmin,
-                    rmax_rvir=self.rmax_rvir, nrad=self.nrad, symmetry=self.symmetry)
+        out = dict(type='multipole', lmax=self.lmax, min_particles=self.min_particles, rmin=self.rmin,
+                   rmax_rvir=self.rmax_rvir, nrad=self.nrad, symmetry=self.symmetry)
+        if self.reg is not None:
+            # only written when set, so subhalo_model.json of unregularised builds is unchanged
+            out['reg'] = self.reg.describe()
+        return out
 
 
 SUBHALO_MODELS = {'spherical': SphericalSubhaloModel, 'multipole': MultipoleSubhaloModel}
@@ -395,15 +513,43 @@ def subhalo_model_from_spec(spec):
     return SUBHALO_MODELS[kind](**spec)
 
 class Potential(ABC):
-    def __init__(self, interface, write_dir):
+    def __init__(self, interface, write_dir, regularization=None):
+        '''
+        regularization: RegularizationScheme (or its spec dict) for the tidal tensor (AgamaPotential.
+        set_regularization). None (default) uses the 'reg' recorded in write_dir/subhalo_model.json, if any (no
+        potential built before 2026-12-10 has one); False turns regularisation off.
+        '''
         self.interface = interface
         self.phi = None
         self.write_dir = write_dir
+        self.regularization = None
+        self._components = None
         self.potential_exists = self.check_potential_exists()
 
         if self.potential_exists:
             print("Potential file already exists. Reading potential from file...")
             self.read_potential(os.path.join(self.write_dir, 'potential.ini'))
+
+        if regularization is None:
+            regularization = self._recorded_regularization()
+        if regularization is not None and regularization is not False:
+            self.set_regularization(regularization)
+
+    def _recorded_regularization(self):
+        '''The subhalo model's 'reg' spec in write_dir/subhalo_model.json, or None.'''
+        import json
+        path = os.path.join(self.write_dir, 'subhalo_model.json') if self.write_dir else None
+        if not path or not os.path.exists(path):
+            return None
+        with open(path) as f:
+            return (json.load(f).get('subhalo_model') or {}).get('reg')
+
+    def set_regularization(self, reg):
+        '''Attach a RegularizationScheme (or spec dict; None / False removes it) for tidal_tensor.'''
+        self.regularization = regularization_from_spec(reg)
+        if self.regularization is not None:
+            self.regularization.setup(self)
+        self._components = None
 
     @abstractmethod
     def construct_potential(self):
@@ -414,6 +560,7 @@ class Potential(ABC):
 
     def read_potential(self, directory):
         self.phi = agama.Potential(file=directory)
+        self._components = None
 
     def tidal_tensor(self):
         if self.phi is None:
@@ -442,8 +589,12 @@ class AgamaPotential(Potential):
         elif len(t) != N:
             raise ValueError("Length of time array must match number of positions.")
 
-        # one vectorised call (agama accepts a per-point t), identical to evaluating point by point
-        d = np.atleast_2d(self.phi.eval(x, der=True, t=np.asarray(t, dtype=float)))
+        t = np.asarray(t, dtype=float)
+        if self.regularization is None:
+            # one vectorised call (agama accepts a per-point t), identical to evaluating point by point
+            d = np.atleast_2d(self.phi.eval(x, der=True, t=t))
+        else:
+            d = self._regularized_hessian(np.asarray(x, dtype=float), t)
 
         d2phidx2  = d[:, 0]
         d2phidy2  = d[:, 1]
@@ -458,9 +609,72 @@ class AgamaPotential(Potential):
         ])
 
         tidal_tensors = np.moveaxis(tidal_tensors, -1, 0)
-        
+
         return tidal_tensors[0] if tidal_tensors.shape[0] == 1 else tidal_tensors
-    
+
+    # wide Plummer "probe" sharing a component's center= trajectory: its force at the origin is G M c / b^3 to
+    # relative precision (|c| / b)^2, so it returns the centre c(t) exactly as agama interpolates the trajectory
+    _PROBE_B = 1e6
+
+    def _component_table(self):
+        '''
+        [(component, centre probe or None)] for every [Potential ...] section of write_dir/potential.ini, in the
+        order agama reads them (phi[j]); the probe is None for a component without center= (the host).
+        '''
+        if self._components is not None:
+            return self._components
+        ini = os.path.join(self.write_dir, 'potential.ini') if self.write_dir else None
+        if not ini or not os.path.exists(ini):
+            raise ValueError("Regularisation needs a potential read from write_dir/potential.ini.")
+        centers = []
+        with open(ini) as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith('[Potential'):
+                    centers.append(None)
+                elif line.startswith('center=') and centers:
+                    centers[-1] = line.split('=', 1)[1].strip()
+        n = len(self.phi) if hasattr(self.phi, '__len__') else 1
+        if n != len(centers):
+            raise ValueError(f"{ini} has {len(centers)} [Potential] sections but the potential has {n} components.")
+        comps = [self.phi[j] for j in range(n)] if n > 1 else [self.phi]
+        table = []
+        for comp, c in zip(comps, centers):
+            probe = None
+            if c is not None:
+                path = c if os.path.isabs(c) else os.path.join(self.write_dir, c)
+                probe = agama.Potential(type='Plummer', mass=1.0, scaleRadius=self._PROBE_B, center=path)
+            table.append((comp, probe))
+        self._components = table
+        return table
+
+    def component_centers(self, t):
+        '''(n_components, N, 3) centre of every component at agama times t (zeros for the host).'''
+        t = np.atleast_1d(np.asarray(t, dtype=float))
+        out = []
+        for _, probe in self._component_table():
+            if probe is None:
+                out.append(np.zeros((len(t), 3)))
+            else:
+                f = np.atleast_2d(probe.force(np.zeros((len(t), 3)), t=t))
+                out.append(f * self._PROBE_B**3 / agama.G)
+        return np.array(out)
+
+    def _regularized_hessian(self, x, t):
+        '''Sum over components of agama's der=True output, each at its regularised point (RegularizationScheme).'''
+        reg = self.regularization
+        d = np.zeros((len(x), 6))
+        for comp, probe in self._component_table():
+            if probe is None:
+                if reg.include_host:
+                    d += np.atleast_2d(comp.eval(reg.displace(x, t), der=True, t=t))
+                else:
+                    d += np.atleast_2d(comp.eval(x, der=True, t=t))
+                continue
+            c = np.atleast_2d(probe.force(np.zeros((len(t), 3)), t=t)) * (self._PROBE_B**3 / agama.G)
+            d += np.atleast_2d(comp.eval(c + reg.displace(x - c, t), der=True, t=t))
+        return d
+
     def tidal_strength(self, x, t=0.0):
         '''
         Largest extensive eigenvalue of the tidal field at each point, or 0 where the field is compressive in every
@@ -954,7 +1168,10 @@ class SymphonyPotential(AgamaPotential):
                                      min_particles=min_particles, symmetry=symmetry)), f, indent=2, default=str)
 
         self.phi = agama.Potential(file=os.path.join(self.write_dir, 'potential.ini'))
+        self._components = None
         self.potential_exists = True
+        if getattr(subhalo_model, 'reg', None) is not None:
+            self.set_regularization(subhalo_model.reg)
 
     @staticmethod
     def _subhalo_snapshot_files(sub_dir):
