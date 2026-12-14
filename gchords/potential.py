@@ -114,11 +114,43 @@ def nfw_mass(r, Rs, logScaleDensity):
 def nfw_potential(r, Rs, logScaleDensity):
     return -16 * np.pi * agama.G * 10**logScaleDensity * Rs**3 * np.log1p(r / Rs) / r
 
+def spherical_extensive_strength(lam_r):
+    '''
+    Tidal strength (Gyr^-2) of a spherical potential from its radial Hessian eigenvalue lam_r = d2U/dr2 =
+    4 pi G rho - 2 G M / r^3 ((km/s/kpc)^2). The tidal tensor is minus the Hessian: its radial eigenvalue
+    2 G M / r^3 - 4 pi G rho is extensive where positive, and the tangential one, -G M / r^3, is always compressive.
+    So the strength is max(-lam_r, 0), the spherical case of AgamaPotential.tidal_strength. It is 0 where
+    rho > 2/3 of the mean enclosed density (for a power law, a log slope shallower than -1), e.g. inside an Einasto
+    core (r <~ 0.03 r_s for alpha = 0.18); an NFW stays positive but -> 0 at its centre. Before
+    2026-11-15 it was max(|lam_r|, |lam_t|), which inside ~2.5 r_s of an NFW was the compressive G M / r^3.
+    '''
+    return np.maximum(-np.asarray(lam_r, dtype=float), 0.0) * 1.0459401725324529
+
+def interp_log_or_linear(x, xp, fp):
+    '''
+    np.interp(x, xp, fp) of a non-negative fp, done in log(fp) between two positive nodes (as the circular-orbit
+    code always did) and linearly in fp where a bracketing node is 0, so zero tidal strengths (compressive fields)
+    interpolate to 0 instead of giving log(0). Outside [xp[0], xp[-1]] it clamps to the end value, like np.interp.
+    For an all-positive fp it is exactly np.exp(np.interp(x, xp, np.log(fp))).
+    '''
+    x, xp, fp = (np.asarray(a, dtype=float) for a in (x, xp, fp))
+    pos = fp > 0
+    if pos.all():
+        return np.exp(np.interp(x, xp, np.log(fp)))
+    if len(xp) == 1:
+        return np.full(x.shape, fp[0])
+    lg = np.exp(np.interp(x, xp, np.log(np.where(pos, fp, 1.0))))
+    lin = np.interp(x, xp, fp)
+    j = np.clip(np.searchsorted(xp, x, side='right'), 1, len(xp) - 1)
+    both = np.where(x <= xp[0], pos[0], np.where(x >= xp[-1], pos[-1], pos[j - 1] & pos[j]))
+    return np.where(both, lg, lin)
+
 def profile_circular(r, params, profile_type):
     '''
     Circular-orbit energy E_circ(r) = Phi(r) + G M(<r) / (2 r) (km^2/s^2, Phi -> 0 at infinity) and tidal strength
-    max(|4 pi G rho - 2 G M / r^3|, G M / r^3) in Gyr^-2 -- the same definitions as
-    SymphonyPotential.circular_energy_radius -- of a spherical_profile fit (PROFILE_EINASTO or PROFILE_NFW).
+    spherical_extensive_strength(4 pi G rho - 2 G M / r^3) = max(2 G M / r^3 - 4 pi G rho, 0) in Gyr^-2 -- the same
+    definitions as SymphonyPotential.circular_energy_radius -- of a spherical_profile fit (PROFILE_EINASTO or
+    PROFILE_NFW).
     '''
     r = np.asarray(r, dtype=float)
     alpha, Rs, log_rho = params
@@ -130,9 +162,8 @@ def profile_circular(r, params, profile_type):
     else:
         raise ValueError(f"profile_type must be PROFILE_EINASTO or PROFILE_NFW, got {profile_type}.")
     G = agama.G
-    lam_t = G * M / r**3
     lam_r = 4 * np.pi * G * rho - 2 * G * M / r**3
-    return phi + G * M / (2 * r), np.maximum(np.abs(lam_r), np.abs(lam_t)) * 1.0459401725324529
+    return phi + G * M / (2 * r), spherical_extensive_strength(lam_r)
 
 def fit_einasto(r, mp, rvir, r_conv, bins=50, p0=(0.18, 10, 5), bounds=((0.175, 0.01, 1.0), (0.185, 50., 10.)),
                 maxfev=1000, binning='equal_count', min_bin_count=20):
@@ -219,6 +250,114 @@ def profile_log_density(r, params, profile_type):
     if profile_type == PROFILE_NFW:
         return nfw_log_density(r, *params[1:])
     raise ValueError(f"profile_type must be PROFILE_EINASTO or PROFILE_NFW, got {profile_type}.")
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Regularisation schemes: how the tidal tensor of a subhalo potential component is evaluated near its centre.
+# ---------------------------------------------------------------------------------------------------------------------
+
+class RegularizationScheme(ABC):
+    '''
+    How AgamaPotential.tidal_tensor regularises the potential components of a construct_potential_subhalo
+    potential near their centres. It acts only where the tidal tensor is evaluated: the potential files, forces and
+    potential values are untouched, so a scheme can be applied to a potential that was built without one
+    (AgamaPotential.set_regularization).
+
+    With a scheme set, tidal_tensor evaluates the potential component by component. Each subhalo component's
+    tidal tensor at x is taken at c + displace(x - c, t), where c is that component's centre at time t (as agama
+    interpolates subhalos/traj_<i>.txt); the host component (centred on the origin) is regularised the same way
+    about the origin if include_host is True, and evaluated at x otherwise. The sum over components is the tensor.
+    '''
+
+    def __init__(self, include_host=False):
+        self.include_host = include_host
+
+    def setup(self, potential):
+        '''Called by AgamaPotential.set_regularization, to resolve defaults from the potential (e.g. its simulation).'''
+
+    @abstractmethod
+    def displace(self, u, t):
+        '''u: (N, 3) positions relative to the component's centre (physical kpc); t: (N,) agama times.
+        Returns the (N, 3) relative positions at which that component's tidal tensor is evaluated.'''
+
+    @abstractmethod
+    def describe(self):
+        '''dict of the scheme's settings (with 'type'), as regularization_from_spec reads it.'''
+
+
+class SoftRegularization(RegularizationScheme):
+    '''
+    Pushes the evaluation point radially outward from the component's centre by the softening scale eps:
+    (r, theta, phi) -> (r + eps, theta, phi) in the component's frame. The tensor at the centre becomes that at a
+    distance eps instead of diverging; at r >> eps the change is of order eps / r (relative). A point exactly at the
+    centre is moved by eps along +x.
+
+    eps: physical kpc. None (default) uses the simulation's Plummer-equivalent softening in physical units at each
+    evaluation time, eps(t) = eps_comoving / h * a(t) (symlib simulation_parameters 'eps', kpc/h comoving; 0.17 for
+    SymphonyMilkyWay and MWest, i.e. 0.243 kpc physical at z = 0), with a(t) interpolated between the snapshot times;
+    this needs a potential with a symlib interface (SymphonyPotential).
+    '''
+
+    def __init__(self, eps=None, include_host=False):
+        super().__init__(include_host=include_host)
+        if eps is not None and not eps >= 0:
+            raise ValueError(f"eps must be >= 0 (physical kpc) or None, got {eps!r}.")
+        self.eps = eps
+        self._t_snap = self._a_snap = self._eps_comoving_phys = None
+
+    def setup(self, potential):
+        if self.eps is not None:
+            return
+        interface = getattr(potential, 'interface', None)
+        if interface is None or not hasattr(interface, 'params'):
+            raise ValueError("SoftRegularization(eps=None) needs a potential with a symlib interface (simulation "
+                             "softening); pass eps in physical kpc instead.")
+        a = np.asarray(interface.scale_factors, dtype=float)
+        t = agama_times(interface.cosmology, a)
+        order = np.argsort(t)
+        self._t_snap, self._a_snap = t[order], a[order]
+        self._eps_comoving_phys = interface.params['eps'] / interface.params['h100']  # physical kpc at a = 1
+
+    def epsilon(self, t):
+        '''Softening (physical kpc) at agama times t.'''
+        t = np.asarray(t, dtype=float)
+        if self.eps is not None:
+            return np.full(t.shape, float(self.eps))
+        if self._t_snap is None:
+            raise ValueError("SoftRegularization(eps=None) is not set up: attach it with "
+                             "AgamaPotential.set_regularization.")
+        return self._eps_comoving_phys * np.interp(t, self._t_snap, self._a_snap)
+
+    def displace(self, u, t):
+        u = np.atleast_2d(np.asarray(u, dtype=float))
+        eps = np.broadcast_to(self.epsilon(t), (len(u),))
+        r = np.linalg.norm(u, axis=1)
+        out = u.copy()
+        pos = r > 0
+        out[pos] = u[pos] * ((r[pos] + eps[pos]) / r[pos])[:, None]
+        out[~pos] = 0.0
+        out[~pos, 0] = eps[~pos]
+        return out
+
+    def describe(self):
+        return dict(type='soft', eps=self.eps, include_host=self.include_host)
+
+
+REGULARIZATIONS = {'soft': SoftRegularization}
+
+def regularization_from_spec(spec):
+    '''
+    RegularizationScheme from a scheme, a dict such as {'type': 'soft', 'eps': None} ('type' picks the class in
+    REGULARIZATIONS, the other keys are its constructor arguments), or None / False (no regularisation: None).
+    '''
+    if spec is None or spec is False:
+        return None
+    if isinstance(spec, RegularizationScheme):
+        return spec
+    spec = dict(spec)
+    kind = spec.pop('type', None)
+    if kind not in REGULARIZATIONS:
+        raise ValueError(f"regularization type must be one of {sorted(REGULARIZATIONS)}, got {kind!r}.")
+    return REGULARIZATIONS[kind](**spec)
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Subhalo models: how SymphonyPotential.construct_potential_subhalo represents the material bound to each subhalo.
@@ -328,15 +467,21 @@ class MultipoleSubhaloModel(SubhaloModel):
     Multipole expansion of order lmax of each subhalo's bound particles (as the host in construct_potential), on a
     radial grid from rmin to max(rmax_rvir * rvir, the outermost bound particle). symmetry defaults to 'spherical'
     for lmax = 0 and 'None' otherwise.
+
+    reg: RegularizationScheme (or its spec dict, e.g. {'type': 'soft'}) applied when the tidal tensor is evaluated;
+    None (default) evaluates the multipoles as they are. It does not change build(): construct_potential_subhalo
+    records it in subhalo_model.json and attaches it to the potential, and SymphonyPotential re-attaches it when it
+    reads that directory (see RegularizationScheme).
     '''
 
-    def __init__(self, lmax=2, min_particles=100, rmin=1e-3, rmax_rvir=1.2, nrad=25, symmetry=None):
+    def __init__(self, lmax=2, min_particles=100, rmin=1e-3, rmax_rvir=1.2, nrad=25, symmetry=None, reg=None):
         super().__init__(min_particles=min_particles)
         self.lmax = lmax
         self.rmin = rmin
         self.rmax_rvir = rmax_rvir
         self.nrad = nrad
         self.symmetry = symmetry if symmetry is not None else ('spherical' if lmax == 0 else 'None')
+        self.reg = regularization_from_spec(reg)
 
     def build(self, x, mp, props):
         rmax = max(self.rmax_rvir * props['rvir'], np.max(np.linalg.norm(x, axis=1)))
@@ -344,8 +489,12 @@ class MultipoleSubhaloModel(SubhaloModel):
                                gridSizeR=self.nrad, particles=(x, mp * np.ones(len(x))))
 
     def describe(self):
-        return dict(type='multipole', lmax=self.lmax, min_particles=self.min_particles, rmin=self.rmin,
-                    rmax_rvir=self.rmax_rvir, nrad=self.nrad, symmetry=self.symmetry)
+        out = dict(type='multipole', lmax=self.lmax, min_particles=self.min_particles, rmin=self.rmin,
+                   rmax_rvir=self.rmax_rvir, nrad=self.nrad, symmetry=self.symmetry)
+        if self.reg is not None:
+            # only written when set, so subhalo_model.json of unregularised builds is unchanged
+            out['reg'] = self.reg.describe()
+        return out
 
 
 SUBHALO_MODELS = {'spherical': SphericalSubhaloModel, 'multipole': MultipoleSubhaloModel}
@@ -364,15 +513,43 @@ def subhalo_model_from_spec(spec):
     return SUBHALO_MODELS[kind](**spec)
 
 class Potential(ABC):
-    def __init__(self, interface, write_dir):
+    def __init__(self, interface, write_dir, regularization=None):
+        '''
+        regularization: RegularizationScheme (or its spec dict) for the tidal tensor (AgamaPotential.
+        set_regularization). None (default) uses the 'reg' recorded in write_dir/subhalo_model.json, if any (no
+        potential built before 2026-12-10 has one); False turns regularisation off.
+        '''
         self.interface = interface
         self.phi = None
         self.write_dir = write_dir
+        self.regularization = None
+        self._components = None
         self.potential_exists = self.check_potential_exists()
 
         if self.potential_exists:
             print("Potential file already exists. Reading potential from file...")
             self.read_potential(os.path.join(self.write_dir, 'potential.ini'))
+
+        if regularization is None:
+            regularization = self._recorded_regularization()
+        if regularization is not None and regularization is not False:
+            self.set_regularization(regularization)
+
+    def _recorded_regularization(self):
+        '''The subhalo model's 'reg' spec in write_dir/subhalo_model.json, or None.'''
+        import json
+        path = os.path.join(self.write_dir, 'subhalo_model.json') if self.write_dir else None
+        if not path or not os.path.exists(path):
+            return None
+        with open(path) as f:
+            return (json.load(f).get('subhalo_model') or {}).get('reg')
+
+    def set_regularization(self, reg):
+        '''Attach a RegularizationScheme (or spec dict; None / False removes it) for tidal_tensor.'''
+        self.regularization = regularization_from_spec(reg)
+        if self.regularization is not None:
+            self.regularization.setup(self)
+        self._components = None
 
     @abstractmethod
     def construct_potential(self):
@@ -383,6 +560,7 @@ class Potential(ABC):
 
     def read_potential(self, directory):
         self.phi = agama.Potential(file=directory)
+        self._components = None
 
     def tidal_tensor(self):
         if self.phi is None:
@@ -411,8 +589,12 @@ class AgamaPotential(Potential):
         elif len(t) != N:
             raise ValueError("Length of time array must match number of positions.")
 
-        # one vectorised call (agama accepts a per-point t), identical to evaluating point by point
-        d = np.atleast_2d(self.phi.eval(x, der=True, t=np.asarray(t, dtype=float)))
+        t = np.asarray(t, dtype=float)
+        if self.regularization is None:
+            # one vectorised call (agama accepts a per-point t), identical to evaluating point by point
+            d = np.atleast_2d(self.phi.eval(x, der=True, t=t))
+        else:
+            d = self._regularized_hessian(np.asarray(x, dtype=float), t)
 
         d2phidx2  = d[:, 0]
         d2phidy2  = d[:, 1]
@@ -427,23 +609,99 @@ class AgamaPotential(Potential):
         ])
 
         tidal_tensors = np.moveaxis(tidal_tensors, -1, 0)
-        
+
         return tidal_tensors[0] if tidal_tensors.shape[0] == 1 else tidal_tensors
-    
-    def tidal_strength(self, x, t=0.0):
-        tidal_tensor = self.tidal_tensor(x, t)
-        if tidal_tensor.ndim == 3:
-            if (tidal_tensor.shape[0] == 3) and (tidal_tensor.shape[1] == 3):
-                tidal_tensor = np.moveaxis(tidal_tensor, -1, 0)
-            eigenvalues = np.linalg.eigvals(tidal_tensor)
-            
-            if eigenvalues.shape[0] == 1:
-                return np.max(np.abs(eigenvalues))
+
+    # wide Plummer "probe" sharing a component's center= trajectory: its force at the origin is G M c / b^3 to
+    # relative precision (|c| / b)^2, so it returns the centre c(t) exactly as agama interpolates the trajectory
+    _PROBE_B = 1e6
+
+    def _component_table(self):
+        '''
+        [(component, centre probe or None)] for every [Potential ...] section of write_dir/potential.ini, in the
+        order agama reads them (phi[j]); the probe is None for a component without center= (the host).
+        '''
+        if self._components is not None:
+            return self._components
+        ini = os.path.join(self.write_dir, 'potential.ini') if self.write_dir else None
+        if not ini or not os.path.exists(ini):
+            raise ValueError("Regularisation needs a potential read from write_dir/potential.ini.")
+        centers = []
+        with open(ini) as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith('[Potential'):
+                    centers.append(None)
+                elif line.startswith('center=') and centers:
+                    centers[-1] = line.split('=', 1)[1].strip()
+        n = len(self.phi) if hasattr(self.phi, '__len__') else 1
+        if n != len(centers):
+            raise ValueError(f"{ini} has {len(centers)} [Potential] sections but the potential has {n} components.")
+        comps = [self.phi[j] for j in range(n)] if n > 1 else [self.phi]
+        table = []
+        for comp, c in zip(comps, centers):
+            probe = None
+            if c is not None:
+                path = c if os.path.isabs(c) else os.path.join(self.write_dir, c)
+                probe = agama.Potential(type='Plummer', mass=1.0, scaleRadius=self._PROBE_B, center=path)
+            table.append((comp, probe))
+        self._components = table
+        return table
+
+    def component_centers(self, t):
+        '''(n_components, N, 3) centre of every component at agama times t (zeros for the host).'''
+        t = np.atleast_1d(np.asarray(t, dtype=float))
+        out = []
+        for _, probe in self._component_table():
+            if probe is None:
+                out.append(np.zeros((len(t), 3)))
             else:
-                return np.max(np.abs(eigenvalues), axis=1)
-        else:
-            eigenvalues = np.linalg.eigvals(tidal_tensor)
-            return np.max(np.abs(eigenvalues))
+                f = np.atleast_2d(probe.force(np.zeros((len(t), 3)), t=t))
+                out.append(f * self._PROBE_B**3 / agama.G)
+        return np.array(out)
+
+    def _regularized_hessian(self, x, t):
+        '''Sum over components of agama's der=True output, each at its regularised point (RegularizationScheme).'''
+        reg = self.regularization
+        d = np.zeros((len(x), 6))
+        for comp, probe in self._component_table():
+            if probe is None:
+                if reg.include_host:
+                    d += np.atleast_2d(comp.eval(reg.displace(x, t), der=True, t=t))
+                else:
+                    d += np.atleast_2d(comp.eval(x, der=True, t=t))
+                continue
+            c = np.atleast_2d(probe.force(np.zeros((len(t), 3)), t=t)) * (self._PROBE_B**3 / agama.G)
+            d += np.atleast_2d(comp.eval(c + reg.displace(x - c, t), der=True, t=t))
+        return d
+
+    def tidal_strength(self, x, t=0.0):
+        '''
+        Largest extensive eigenvalue of the tidal field at each point, or 0 where the field is compressive in every
+        direction.
+
+        tidal_tensor returns agama's der=True output, the tidal tensor T = -d2Phi/dx_i dx_j (agama: "acceleration
+        derivatives"). An extensive (stretching) direction is a positive eigenvalue of T (point mass: +2GM/r^3
+        radially, -GM/r^3 in the two compressive tangential directions). The strength is max(max eig(T), 0).
+
+        Before 2026-11-15 it was max|eig(T)|. That also counted compressive eigenvalues as tidal strength: in an NFW
+        host inside ~2.5 r_s the compressive tangential eigenvalue -GM/r^3 is larger in magnitude than the extensive
+        radial one, 2GM/r^3 - 4 pi G rho, so the stored value was GM/r^3 there. And a field compressive in every
+        direction (a cored density, T = -4 pi G rho / 3 * I) still drove mass loss, so the mass-loss models'
+        alpha <= 0 check never applied. Files written since carry tidal_strength_extensive=True.
+
+        A point where agama returns a non-finite tensor (seen for a Symphony host multipole at r ~ 0.03 from its
+        centre) gets NaN instead of raising, so callers can decide how to fill it; see compute_cluster_tidal_field.
+        '''
+        T = self.tidal_tensor(x, t)
+        single = T.ndim == 2
+        T = T.reshape(-1, 3, 3)   # tidal_tensor returns (N, 3, 3), or (3, 3) for one point
+        finite = np.isfinite(T).all(axis=(1, 2))
+        strength = np.full(len(T), np.nan)
+        if finite.any():
+            # T is symmetric: eigvalsh gives real eigenvalues in ascending order, so [:, -1] is the largest
+            strength[finite] = np.maximum(np.linalg.eigvalsh(T[finite])[:, -1], 0.0)
+        return strength[0] if single or len(strength) == 1 else strength
 
 class SymphonyPotential(AgamaPotential):
     def check_potential_exists(self):
@@ -610,8 +868,10 @@ class SymphonyPotential(AgamaPotential):
             lambda_t = (1/r) dU/dr = G M / r**3                  (tangential, twice)
             lambda_r = d2U/dr2    = 4 pi G rho - 2 G M / r**3    (radial)
         with M(<r) from all valid host particles and 4 pi r**2 rho = dM/dr estimated from the k_density valid
-        particles on either side in radius. The tidal strength is max(|lambda_r|, |lambda_t|) in Gyr^-2, the same
-        definition and units as AgamaPotential.tidal_strength * 1.0459401725324529 in compute_cluster_tidal_field.
+        particles on either side in radius. The tidal strength is max(-lambda_r, 0) in Gyr^-2
+        (spherical_extensive_strength; lambda_t is always compressive), the same definition and units as
+        AgamaPotential.tidal_strength * 1.0459401725324529 in compute_cluster_tidal_field. Before 2026-11-15 it was
+        max(|lambda_r|, |lambda_t|); files written since carry tidal_strength_extensive=True.
         K_circ = v_c**2 / 2 = G M / (2 r). Snapshots with fewer than min_particles valid particles are NaN.
         Energies are in km^2/s^2, radii in physical kpc.
 
@@ -656,43 +916,19 @@ class SymphonyPotential(AgamaPotential):
             E = K + U
 
             # nearest bound particle to each target radius, each particle used at most once
-            bound_idx = np.where(ok & (E < 0) & (r > 0))[0]
-            if len(bound_idx) == 0:
+            tab = circular_table_from_particles(r, U, E, ok, mp, r_target, spacing=spacing, k_density=k_density)
+            if tab is None:
                 continue
-            bound_idx = bound_idx[np.argsort(r[bound_idx])]
-            r_b = r[bound_idx]
-            coord = np.log10 if spacing == 'log' else (lambda a: a)
-            j = np.clip(np.searchsorted(coord(r_b), coord(r_target)), 1, len(r_b) - 1)
-            j = np.where(np.abs(coord(r_b[j - 1]) - coord(r_target)) <= np.abs(coord(r_b[j]) - coord(r_target)),
-                         j - 1, j) if len(r_b) > 1 else np.zeros(n_points, dtype=int)
-            sel = bound_idx[np.unique(j)]
-            n_sel = len(sel)
-
-            # enclosed mass and local density from the valid particles, as seen by profile_info
-            r_valid = np.sort(r[ok])
-            r_s = r[sel]
-            n_enc = np.searchsorted(r_valid, r_s)
-            M = n_enc * mp
-            lo = np.clip(n_enc - k_density, 0, len(r_valid) - 1)
-            hi = np.clip(n_enc + k_density, 0, len(r_valid) - 1)
-            dMdr = (hi - lo) * mp / (r_valid[hi] - r_valid[lo])
-            rho = dMdr / (4 * np.pi * r_s**2)
-
-            lam_t = G * M / r_s**3
-            lam_r = 4 * np.pi * G * rho - 2 * G * M / r_s**3
-            K_circ = G * M / (2 * r_s)
-
-            row = slice(0, n_sel)
+            sel = tab['particle']
+            row = slice(0, len(sel))
             out['particle_index'][i, row] = sel
-            out['r'][i, row], out['M_enc'][i, row] = r_s, M
-            out['U'][i, row], out['K'][i, row], out['E'][i, row] = U[sel], K[sel], E[sel]
-            out['K_circ'][i, row], out['E_circ'][i, row] = K_circ, U[sel] + K_circ
-            out['lambda_r'][i, row], out['lambda_t'][i, row] = lam_r, lam_t
-            # (km/s/kpc)^2 -> Gyr^-2, as in GChords.compute_cluster_tidal_field
-            out['tidal_strength'][i, row] = np.maximum(np.abs(lam_r), np.abs(lam_t)) * 1.0459401725324529
+            out['K'][i, row] = K[sel]
+            for key in ('r', 'M_enc', 'U', 'E', 'K_circ', 'E_circ', 'lambda_r', 'lambda_t', 'tidal_strength'):
+                out[key][i, row] = tab[key]
 
         out.update(snapshots=snapshots, scale_factor=self.interface.scale_factors[snapshots],
-                   time=self._agama_times()[snapshots], r_target=r_target)
+                   time=self._agama_times()[snapshots], r_target=r_target,
+                   tidal_strength_extensive=True)   # 2026-11-15 convention, see spherical_extensive_strength
         np.savez_compressed(path, **out)
         return out
 
@@ -881,33 +1117,12 @@ class SymphonyPotential(AgamaPotential):
                 return
             r_conv = get_convergence_radius(params, self.interface.scale_factors[snapshot])
 
-            # bound particles of every subhalo inside the host
-            ids, xs, owner = [], [], []
-            for i in range(1, n_halo):
-                if not (rs['ok'][i, snapshot] and 0 <= first_infall[i] <= snapshot):
-                    continue
-                p = p_all[i]
-                ok = p['ok']
-                if np.sum(ok) < n_min:
-                    continue
-                b = is_bound(p['x'][ok], p['v'][ok], rs['x'][i, snapshot], rs['v'][i, snapshot], params)
-                if np.sum(b) < n_min:
-                    continue
-                ids.append(p['id'][ok][b])
-                xs.append(p['x'][ok][b])
-                owner.append(np.full(np.sum(b), i))
+            # bound particles of every subhalo inside the host, each given to one subhalo (subhalo_ownership)
+            own = subhalo_ownership(p_all, rs, first_infall, snapshot, params, n_min)
+            ids, xs, owner = own['ids'], own['x'], own['owner']
 
             claimed = []
-            if ids:
-                ids, xs, owner = np.concatenate(ids), np.concatenate(xs), np.concatenate(owner)
-                # a particle bound to several subhalos goes to the one with the fewest bound particles
-                n_bound = np.bincount(owner, minlength=n_halo)[owner]
-                order = np.lexsort((owner, n_bound, ids))
-                ids, xs, owner = ids[order], xs[order], owner[order]
-                first = np.ones(len(ids), dtype=bool)
-                first[1:] = ids[1:] != ids[:-1]
-                ids, xs, owner = ids[first], xs[first], owner[first]
-
+            if len(ids):
                 for i in np.unique(owner):
                     sel = owner == i
                     if np.sum(sel) < n_min:
@@ -953,7 +1168,10 @@ class SymphonyPotential(AgamaPotential):
                                      min_particles=min_particles, symmetry=symmetry)), f, indent=2, default=str)
 
         self.phi = agama.Potential(file=os.path.join(self.write_dir, 'potential.ini'))
+        self._components = None
         self.potential_exists = True
+        if getattr(subhalo_model, 'reg', None) is not None:
+            self.set_regularization(subhalo_model.reg)
 
     @staticmethod
     def _subhalo_snapshot_files(sub_dir):
@@ -1013,24 +1231,161 @@ class SymphonyPotential(AgamaPotential):
         with open(os.path.join(self.write_dir, 'potential.ini'), 'w') as f:
             f.write("\n".join(lines) + "\n")
 
-def is_bound(q, p, subhalo_pos, subhalo_vel, params):
+def bound_state(q, p, subhalo_pos, subhalo_vel, params):
+    '''
+    The iterative unbinding of is_bound, with its last pass kept.
+
+    Three passes: the specific energy E = |p - subhalo_vel|^2 / 2 + U of every particle, with U the
+    symlib.profile_info potential (km^2/s^2, its raw PE * vmax**2 including the outer-boundary term) of the
+    particles still bound after the previous pass, about subhalo_pos; then bound = E < 0.
+
+    Returns a dict:
+        ok      (N,) bool   bound after the last pass (what is_bound returns)
+        E, U    (N,)        energy and potential of every particle in the last pass (NaN if no pass ran)
+        ok_used (N,) bool   the particles whose mass made that U (bound after the second-to-last pass)
+        r       (N,)        |q - subhalo_pos| (physical kpc)
+    E is the energy the bound / unbound decision of every particle was made with, so for a bound particle it is
+    its binding energy to the subhalo in the same potential as U.
+    '''
+    q, p = np.asarray(q), np.asarray(p)
+    n = len(q)
+    out = dict(ok=np.zeros(n, dtype=bool), E=np.full(n, np.nan), U=np.full(n, np.nan),
+               ok_used=np.zeros(n, dtype=bool), r=np.full(n, np.nan))
+    if (q.size == 0) or (n == 0):
+        return out
     dq = q - subhalo_pos
     dp = p - subhalo_vel
+    out['r'] = np.linalg.norm(dq, axis=1)
 
     ke = np.sum(dp**2, axis=1) / 2
-    ok = np.ones(len(ke), dtype=bool)
-
-    if (dq.size == 0) or (len(ke) == 0):
-        return np.array([], dtype=bool)
+    ok = np.ones(n, dtype=bool)
 
     for _ in range(3):
-        if (np.sum(ok) == 0) or (len(dq) == 0):
-            return ok
+        if np.sum(ok) == 0:
+            break
         _, vmax, pe, _ = symlib.profile_info(params, dq, ok=ok)
-        E = ke + pe * vmax**2
-        ok = E < 0
+        out['ok_used'] = ok
+        out['U'] = pe * vmax**2
+        out['E'] = ke + out['U']
+        ok = out['E'] < 0
 
-    return ok
+    out['ok'] = ok
+    return out
+
+
+def is_bound(q, p, subhalo_pos, subhalo_vel, params):
+    if (np.asarray(q).size == 0) or (len(p) == 0):
+        return np.array([], dtype=bool)
+    return bound_state(q, p, subhalo_pos, subhalo_vel, params)['ok']
+
+
+def subhalo_ownership(p_all, rs, first_infall, snapshot, params, n_min, only_ids=None, keep_state=False):
+    '''
+    Which subhalo each particle is bound to at one snapshot, by construct_potential_subhalo's rule (which calls
+    this): every subhalo i >= 1 that has fallen into the host (0 <= first_infall[i] <= snapshot) and is tracked by
+    Rockstar (rs['ok'][i, snapshot]) and has at least n_min valid particles has those particles cut to the ones bound
+    to it (is_bound, about its Rockstar position and velocity); subhalos with fewer than n_min bound particles are
+    dropped; a particle bound to several (nested) subhalos goes to the one with the fewest bound particles.
+
+    Whether the subhalo then gets a potential is decided by the caller (construct_potential_subhalo needs n_min of
+    them left after this assignment, and a successful SubhaloModel.build()).
+
+    only_ids: if given, only subhalos whose valid particles include one of these ids are considered, and only these
+        ids are returned. The assignment of each of these ids is unchanged by this, since it depends only on the
+        subhalos that contain it and on their full bound counts.
+    keep_state: also return each considered subhalo's bound_state (for subhalo circular-orbit tables).
+
+    Returns a dict: ids, x (host-centric), E (binding energy to the owning subhalo, bound_state's last pass), owner
+    (subhalo index), one row per assigned particle sorted by id; n_bound (n_halo,) bound particles per subhalo
+    (0 if not considered); state {i: bound_state dict} if keep_state.
+    '''
+    n_halo = rs.shape[0]
+    n_bound = np.zeros(n_halo, dtype=int)
+    state = {}
+    ids, xs, Es, owner = [], [], [], []
+    for i in range(1, n_halo):
+        if not (rs['ok'][i, snapshot] and 0 <= first_infall[i] <= snapshot):
+            continue
+        p = p_all[i]
+        ok = p['ok']
+        if np.sum(ok) < n_min:
+            continue
+        if only_ids is not None and not np.any(np.isin(p['id'][ok], only_ids)):
+            continue
+        st = bound_state(p['x'][ok], p['v'][ok], rs['x'][i, snapshot], rs['v'][i, snapshot], params)
+        b = st['ok']
+        if np.sum(b) < n_min:
+            continue
+        n_bound[i] = np.sum(b)
+        if keep_state:
+            state[i] = st
+        sel = b if only_ids is None else (b & np.isin(p['id'][ok], only_ids))
+        ids.append(p['id'][ok][sel])
+        xs.append(p['x'][ok][sel])
+        Es.append(st['E'][sel])
+        owner.append(np.full(np.sum(sel), i))
+
+    out = dict(ids=np.array([], dtype=np.int64), x=np.zeros((0, 3)), E=np.array([]), owner=np.array([], dtype=int),
+               n_bound=n_bound)
+    if keep_state:
+        out['state'] = state
+    if not ids:
+        return out
+    ids, xs, Es, owner = np.concatenate(ids), np.concatenate(xs), np.concatenate(Es), np.concatenate(owner)
+    # a particle bound to several subhalos goes to the one with the fewest bound particles
+    order = np.lexsort((owner, n_bound[owner], ids))
+    ids, xs, Es, owner = ids[order], xs[order], Es[order], owner[order]
+    first = np.ones(len(ids), dtype=bool)
+    first[1:] = ids[1:] != ids[:-1]
+    out.update(ids=ids[first], x=xs[first], E=Es[first], owner=owner[first])
+    return out
+
+
+def circular_table_from_particles(r, U, E, ok, mp, r_target, spacing='log', k_density=32):
+    '''
+    Circular-orbit table of a spherical particle potential, as in SymphonyPotential.circular_energy_radius (which
+    calls this for the host): the bound particle (ok, E < 0, r > 0) nearest each target radius (each used once) is
+    a table point at its radius r_s, with
+        M = mp x (ok particles inside r_s),  4 pi r_s^2 rho = dM/dr from the k_density ok particles on either side,
+        lambda_t = G M / r_s^3,  lambda_r = 4 pi G rho - 2 G M / r_s^3,  K_circ = G M / (2 r_s),
+        E_circ = U(particle) + K_circ,  tidal_strength = max(-lambda_r, 0) in Gyr^-2 (spherical_extensive_strength).
+    r: radii about the centre (physical kpc); U, E: potential and energy (km^2/s^2) of each particle in one
+    potential; ok: the particles whose mass made U.
+
+    Returns a dict of (n_sel,) arrays (n_sel <= len(r_target)): particle (index into r), r, M_enc, U, E, K_circ,
+    E_circ, lambda_r, lambda_t, tidal_strength; None if there is no bound particle.
+    '''
+    G = agama.G
+    bound_idx = np.where(ok & (E < 0) & (r > 0))[0]
+    if len(bound_idx) == 0:
+        return None
+    bound_idx = bound_idx[np.argsort(r[bound_idx])]
+    r_b = r[bound_idx]
+    coord = np.log10 if spacing == 'log' else (lambda a: a)
+    if len(r_b) > 1:
+        j = np.clip(np.searchsorted(coord(r_b), coord(r_target)), 1, len(r_b) - 1)
+        j = np.where(np.abs(coord(r_b[j - 1]) - coord(r_target)) <= np.abs(coord(r_b[j]) - coord(r_target)), j - 1, j)
+    else:
+        j = np.zeros(len(r_target), dtype=int)
+    sel = bound_idx[np.unique(j)]
+
+    # enclosed mass and local density from the ok particles, as seen by profile_info
+    r_valid = np.sort(r[ok])
+    r_s = r[sel]
+    n_enc = np.searchsorted(r_valid, r_s)
+    M = n_enc * mp
+    lo = np.clip(n_enc - k_density, 0, len(r_valid) - 1)
+    hi = np.clip(n_enc + k_density, 0, len(r_valid) - 1)
+    dMdr = (hi - lo) * mp / (r_valid[hi] - r_valid[lo])
+    rho = dMdr / (4 * np.pi * r_s**2)
+
+    lam_t = G * M / r_s**3
+    lam_r = 4 * np.pi * G * rho - 2 * G * M / r_s**3
+    K_circ = G * M / (2 * r_s)
+    # (km/s/kpc)^2 -> Gyr^-2, as in GChords.compute_cluster_tidal_field
+    return dict(particle=sel, r=r_s, M_enc=M, U=U[sel], E=E[sel], K_circ=K_circ, E_circ=U[sel] + K_circ,
+                lambda_r=lam_r, lambda_t=lam_t,
+                tidal_strength=spherical_extensive_strength(lam_r))
 
 
 def get_bounded_particles(q, p, subhalo_pos, subhalo_vel, params):

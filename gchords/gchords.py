@@ -1,4 +1,5 @@
 import os
+import json
 import numpy as np
 import pandas as pd
 import symlib
@@ -6,6 +7,129 @@ from tqdm import tqdm
 from scipy.interpolate import UnivariateSpline, PchipInterpolator
 from gchords.sampler import ValcinAgeModel
 from gchords import potential
+
+def _profile_fit(sph, halo, snapshot):
+    '''(params, profile_type, r_conv) of halo's spherical_profile fit at snapshot, or None if it has none.'''
+    if sph is None:
+        return None
+    k = np.flatnonzero(np.asarray(sph["snapshots"]) == snapshot)
+    h = np.flatnonzero(np.asarray(sph["halos"]) == halo)
+    if not (len(k) and len(h)):
+        return None
+    k, h = k[0], h[0]
+    ptype = int(sph["profile_type"][h, k])
+    params = sph["params"][h, k]
+    r_conv = float(sph["r_conv"][k])
+    if ptype == potential.PROFILE_UNTRACKED or not np.all(np.isfinite(params[1:])) or not r_conv > 0:
+        return None
+    return params, ptype, r_conv
+
+
+def _circular_table(r_tab, Ec_tab, ts_tab, fit=None, n_inner=200, r_inner_min=1e-4):
+    '''
+    (r, E_circ, tidal_strength, r_conv, profile_type) from a particle circular-orbit table, as described in
+    GChords.circular_table: r increasing, E_circ sorted separately and matched by rank (monotonic), and, if fit =
+    (params, profile_type, r_conv) is given, the fit's E_circ (shifted to the particle table's at r_conv) and tidal
+    strength at r <= r_conv. None if fewer than 2 usable table points.
+    '''
+    r_tab, Ec_tab, ts_tab = (np.asarray(a, dtype=float) for a in (r_tab, Ec_tab, ts_tab))
+    # ts = 0 (compressive) radii are kept: dropping them would also drop their E_circ from the table
+    good = np.isfinite(r_tab) & np.isfinite(Ec_tab) & np.isfinite(ts_tab) & (r_tab > 0) & (ts_tab >= 0)
+    if np.sum(good) < 2:
+        return None
+    order = np.argsort(r_tab[good])
+    r = r_tab[good][order]
+    ts = ts_tab[good][order]
+    Ec = np.sort(Ec_tab[good])
+
+    r_conv, ptype = np.nan, potential.PROFILE_UNTRACKED
+    if fit is not None:
+        params, ptype, r_conv = fit
+        r_in = np.logspace(np.log10(min(r_inner_min, r_conv / 1e3)), np.log10(r_conv), n_inner)
+        Ec_in, ts_in = potential.profile_circular(r_in, params, ptype)
+        # match the fit's E_circ to the particle table's at r_conv
+        Ec_in += np.interp(np.log(r_conv), np.log(r), Ec) - Ec_in[-1]
+        out = r > r_conv
+        r = np.concatenate([r_in, r[out]])
+        Ec = np.concatenate([Ec_in, Ec[out]])
+        ts = np.concatenate([ts_in, ts[out]])
+
+    return r, Ec, ts, r_conv, ptype
+
+
+def circular_radius_samples(tidal_data, circular_tidal_data, write_dir=None):
+    '''
+    The circular-orbit radius R_c(E, t) and its tidal strength on every orbit sample of compute_cluster_tidal_field
+    (100 per snapshot), i.e. what CircularOrbitMassLossModel uses along each orbit. compute_cluster_circular_tidal_field
+    (or its subhalo variant) gives R_c only at snapshots; here it is interpolated onto each track's sample times
+    the same way CircularOrbitMassLossModel.omega_tilde interpolates the tidal strength: linearly in log (linearly
+    in the strength next to a zero; potential.interp_log_or_linear), in
+    Agama time, over the track's finite snapshot values, clamped to the first / last one outside them.
+
+    tidal_data: compute_cluster_tidal_field's output (dict or npz; uses time, particle_index).
+    circular_tidal_data: compute_cluster_circular_tidal_field's or compute_cluster_subhalo_circular_tidal_field's
+        output (dict or npz path). For the subhalo variant R_c is about
+        the subhalo centre at snapshots it owns, so the interpolation is across a change of origin between an
+        owned and an unowned snapshot (as it is for the tidal strength in the mass-loss model); 'owner' on the
+        samples says which applies.
+
+    One entry per particle track, in tidal_data's particle_index order (clusters sharing a star particle share
+    a track; map a cluster with index_to_pos[particle_index]). Saves and returns a dict of object arrays
+    (n_tracked,), each entry aligned with tidal_data['time'][k] (the sample times, Agama units, which are not
+    copied here; empty for an untracked particle):
+        r_circ                 R_c on the samples (kpc)
+        tidal_strength_circ    tidal strength at R_c on the samples (Gyr^-2)
+        snapshot               the snapshot at or before each sample (index into the circular arrays)
+        owner                  (subhalo variant only) owner at that snapshot (0 = host)
+    plus particle_index, and n_no_circular: tracks with no finite circular value (all NaN on their samples).
+    '''
+    circ = circular_tidal_data
+    if isinstance(circ, (str, os.PathLike)):
+        circ = dict(np.load(circ))
+    p_tid = np.asarray(tidal_data["particle_index"])
+    if not np.array_equal(np.asarray(circ["particle_index"]), p_tid):
+        raise ValueError("circular_tidal_data and tidal_data list different particles.")
+    t_snap = np.asarray(circ["time"], dtype=float)
+    r_c = np.asarray(circ["r_circ"], dtype=float)
+    ts_c = np.asarray(circ["tidal_strength_circ"], dtype=float)
+    owner = np.asarray(circ["owner"]) if "owner" in circ else None
+
+    n = len(p_tid)
+    out_r, out_ts, out_s = ([None] * n for _ in range(3))
+    out_o = [None] * n if owner is not None else None
+    n_no_circ = 0
+    for k in range(n):
+        t = tidal_data["time"][k]
+        t = np.asarray([] if t is None or (len(t) and t[0] is None) else t, dtype=float)
+        snap = np.clip(np.searchsorted(t_snap, t, side='right') - 1, 0, len(t_snap) - 1)
+        out_s[k] = snap.astype(np.int16)
+        if out_o is not None:
+            out_o[k] = owner[snap, k].astype(np.int32)
+        ok = np.isfinite(r_c[:, k]) & (r_c[:, k] > 0) & np.isfinite(ts_c[:, k]) & (ts_c[:, k] >= 0)
+        if not ok.any():
+            n_no_circ += int(len(t) > 0)
+            out_r[k] = np.full(len(t), np.nan)
+            out_ts[k] = np.full(len(t), np.nan)
+            continue
+        out_r[k] = np.exp(np.interp(t, t_snap[ok], np.log(r_c[ok, k])))
+        out_ts[k] = potential.interp_log_or_linear(t, t_snap[ok], ts_c[ok, k])
+
+    def obj(a):
+        arr = np.empty(n, dtype=object)
+        arr[:] = a
+        return arr
+
+    out = dict(r_circ=obj(out_r), tidal_strength_circ=obj(out_ts), snapshot=obj(out_s),
+               particle_index=p_tid, n_no_circular=n_no_circ)
+    if out_o is not None:
+        out["owner"] = obj(out_o)
+    # the tidal-strength convention is that of the circular input (True: 2026-11-15 extensive strength)
+    out["tidal_strength_extensive"] = bool("tidal_strength_extensive" in circular_tidal_data
+                                           and np.all(circular_tidal_data["tidal_strength_extensive"]))
+    if write_dir is not None:
+        np.savez_compressed(write_dir, **out)
+    return out
+
 
 class GChords(object):
     def __init__(
@@ -61,12 +185,19 @@ class GChords(object):
 
         files: array of csv paths. Row order and per-file boundaries are
             recorded so that write_to_pool() can later write results back
-            to each original file.
+            to each original file. A file may be empty (header only), e.g. a
+            realization that drew zero GCs; it keeps a zero-length slot in
+            the boundaries and is written back header-only.
         '''
         self.pool_files = list(files)
         dfs = [pd.read_csv(f) for f in self.pool_files]
         self.pool_boundaries = np.cumsum([0] + [len(df) for df in dfs])
-        self.set_particle_tags(pd.concat(dfs, ignore_index=True))
+        # pandas reads a header-only csv with object-dtype columns, and concatenating it upcasts the integer
+        # columns (halo_index, nimbus_index, ...) of the other files to object. Empty frames add no rows, so
+        # leave them out of the concatenation; pool_boundaries above still records their zero-length slots.
+        nonempty = [df for df in dfs if len(df) > 0]
+        tags = pd.concat(nonempty, ignore_index=True) if nonempty else dfs[0]
+        self.set_particle_tags(tags)
 
     def write_to_pool(self, xv=True, bound=False):
         '''
@@ -362,8 +493,11 @@ class GChords(object):
         edges[1:] = np.cumsum(sizes)
         starts = edges[:-1]
         
-        # flattened index of particles tagged with GCs
-        self.particle_tags["particle_index"] = self.particle_tags["nimbus_index"] + starts[self.particle_tags["halo_index"]]
+        # flattened index of particles tagged with GCs; explicit int64 so an empty or object-dtype tag table
+        # (e.g. read from a header-only realization csv) still indexes `starts`
+        halo_index = self.particle_tags["halo_index"].to_numpy(dtype=np.int64)
+        nimbus_index = self.particle_tags["nimbus_index"].to_numpy(dtype=np.int64)
+        self.particle_tags["particle_index"] = nimbus_index + starts[halo_index]
         return self.particle_tags["particle_index"].unique()
 
     def compute_cluster_tidal_field(self, potential, write_dir='tidal_field.npz', batch_size=1):
@@ -373,6 +507,11 @@ class GChords(object):
         batch_size: number of orbits whose samples are evaluated in one potential.tidal_strength call. Each point is
         evaluated independently, so the result does not depend on it; larger batches give agama's OpenMP threads
         more points per call (useful for many-component subhalo potentials). 1 = one call per orbit.
+
+        Samples where the potential's tidal tensor is not finite (potential.tidal_strength returns NaN, e.g. an orbit
+        passing within ~0.03 of a multipole's centre) are filled by linear interpolation in time between the
+        track's finite neighbouring samples; each orbit has 100 samples per snapshot, so a lone bad sample changes
+        little. A track with no finite sample raises ValueError. The number of filled samples is printed.
         '''
         if self.particle_tracks is None:
             raise ValueError("No particle tracks found. Run track_clusters() first.")
@@ -383,6 +522,7 @@ class GChords(object):
         _int_st = [None] * n_tracks
 
         age_int = self.interface.cosmology.age(1/self.interface.scale_factors - 1) / 0.97779222
+        n_filled, n_filled_tracks, r_bad_min = 0, 0, np.inf
 
         with tqdm(total=n_tracks) as bar:
             for b0 in range(0, n_tracks, max(1, int(batch_size))):
@@ -414,16 +554,34 @@ class GChords(object):
                 if batch:
                     x_all = np.concatenate([b[2] for b in batch])
                     t_all = np.concatenate([b[1] for b in batch])
-                    st_all = np.atleast_1d(potential.tidal_strength(x_all, t=t_all / 0.97779222)) * 1.0459401725324529
+                    # t_all is already in Agama time units (age / 0.97779222), the units of potential.ini's timestamps
+                    st_all = np.atleast_1d(potential.tidal_strength(x_all, t=t_all)) * 1.0459401725324529
                     off = 0
-                    for k, t_sample, _ in batch:
+                    for k, t_sample, x_sample in batch:
                         st_sample = st_all[off:off + len(t_sample)]
                         off += len(t_sample)
+                        bad = ~np.isfinite(st_sample)
+                        if bad.any():
+                            if bad.all():
+                                raise ValueError(
+                                    f"Tidal strength is non-finite at every sample of track {k} "
+                                    f"(particle_index {self.particle_indices[k]})."
+                                )
+                            st_sample = st_sample.copy()
+                            st_sample[bad] = np.interp(t_sample[bad], t_sample[~bad], st_sample[~bad])
+                            n_filled += int(bad.sum())
+                            n_filled_tracks += 1
+                            r_bad = np.linalg.norm(x_sample[bad], axis=1)
+                            r_bad_min = min(r_bad_min, float(r_bad.min()))
                         _t[k] = t_sample
                         _st[k] = st_sample
                         spl_st = PchipInterpolator(t_sample, np.sqrt(st_sample)) # root of tidal frequency is `tidal strength`
                         _int_st[k] = spl_st.integrate(t_sample[0], t_sample[-1])
                 bar.update(min(n_tracks, b0 + max(1, int(batch_size))) - b0)
+
+        if n_filled:
+            print(f"compute_cluster_tidal_field: filled {n_filled} non-finite tidal-strength samples on "
+                  f"{n_filled_tracks} track(s) by interpolation in time (closest bad sample at r = {r_bad_min:.3g}).")
 
         np.savez_compressed(
             write_dir,
@@ -431,6 +589,15 @@ class GChords(object):
             time=np.array(_t, dtype=object),
             integrated_tidal_field=_int_st,
             particle_index=self.particle_indices,
+            # marks files written after the 2026-11-06 fix: the potential is evaluated at the sample times in Agama
+            # units. Older files evaluated it at time / 0.97779222 (~2.3% late), which misplaces moving subhalo
+            # components relative to their clusters.
+            potential_time_fixed=True,
+            # marks files written after the 2026-11-15 change: tidal_field is the largest extensive eigenvalue
+            # (0 where compressive; AgamaPotential.tidal_strength). Older files hold max|eig|.
+            tidal_strength_extensive=True,
+            # the potential's tidal-tensor RegularizationScheme (potential.py), as JSON; 'null' = none
+            regularization=json.dumps(reg.describe() if (reg := getattr(potential, 'regularization', None)) else None),
         )
 
     def set_spherical_profile(self, sph):
@@ -463,42 +630,11 @@ class GChords(object):
         if len(j) == 0:
             return None
         j = j[0]
-        r_tab = self.circEr["r"][j]
-        Ec_tab = self.circEr["E_circ"][j]
-        ts_tab = self.circEr["tidal_strength"][j]
-        good = np.isfinite(r_tab) & np.isfinite(Ec_tab) & np.isfinite(ts_tab) & (r_tab > 0) & (ts_tab > 0)
-        if np.sum(good) < 2:
-            return None
-        order = np.argsort(r_tab[good])
-        r = r_tab[good][order]
-        ts = ts_tab[good][order]
-        Ec = np.sort(Ec_tab[good])
-
-        r_conv, ptype = np.nan, potential.PROFILE_UNTRACKED
-        if use_profile:
-            sph = self.spherical_profile
-            k = np.flatnonzero(np.asarray(sph["snapshots"]) == snapshot)
-            h = np.flatnonzero(np.asarray(sph["halos"]) == 0)
-            if len(k) and len(h):
-                k, h = k[0], h[0]
-                ptype = int(sph["profile_type"][h, k])
-                params = sph["params"][h, k]
-                r_conv = float(sph["r_conv"][k])
-                ok = ptype != potential.PROFILE_UNTRACKED and np.all(np.isfinite(params[1:])) and r_conv > 0
-                if not ok:
-                    r_conv, ptype = np.nan, potential.PROFILE_UNTRACKED
-
-        if ptype != potential.PROFILE_UNTRACKED:
-            r_in = np.logspace(np.log10(min(r_inner_min, r_conv / 1e3)), np.log10(r_conv), n_inner)
-            Ec_in, ts_in = potential.profile_circular(r_in, params, ptype)
-            # match the fit's E_circ to the particle table's at r_conv
-            Ec_in += np.interp(np.log(r_conv), np.log(r), Ec) - Ec_in[-1]
-            out = r > r_conv
-            r = np.concatenate([r_in, r[out]])
-            Ec = np.concatenate([Ec_in, Ec[out]])
-            ts = np.concatenate([ts_in, ts[out]])
-
-        return r, Ec, ts, r_conv, ptype
+        fit = _profile_fit(self.spherical_profile, 0, snapshot) if use_profile else None
+        # the strength is recomputed from lambda_r, so files written before the 2026-11-15 change (which stored
+        # max(|lambda_r|, |lambda_t|) as tidal_strength) give the extensive strength too
+        ts = potential.spherical_extensive_strength(self.circEr["lambda_r"][j])
+        return _circular_table(self.circEr["r"][j], self.circEr["E_circ"][j], ts, fit, n_inner, r_inner_min)
 
     def compute_cluster_circular_tidal_field(self, write_dir='circular_tidal_field.npz', use_profile=True,
                                              n_inner=200, r_inner_min=1e-4):
@@ -547,17 +683,206 @@ class GChords(object):
             r, Ec, ts, r_conv, ptype = table
             log_rc = np.interp(E[snapshot, rows], Ec, np.log(r))
             r_circ[snapshot, rows] = np.exp(log_rc)
-            ts_circ[snapshot, rows] = np.exp(np.interp(log_rc, np.log(r), np.log(ts)))
+            ts_circ[snapshot, rows] = potential.interp_log_or_linear(log_rc, np.log(r), ts)
             r_conv_snap[snapshot], ptype_snap[snapshot] = r_conv, ptype
             if np.isfinite(r_conv):
                 inside[snapshot, rows] = r_circ[snapshot, rows] <= r_conv
 
         time = self.interface.cosmology.age(1 / self.interface.scale_factors - 1) / 0.97779222
         out = dict(r_circ=r_circ, tidal_strength_circ=ts_circ, inside_r_conv=inside, r_conv=r_conv_snap,
-                   host_profile_type=ptype_snap, time=time, particle_index=self.particle_indices)
+                   host_profile_type=ptype_snap, time=time, particle_index=self.particle_indices,
+                   tidal_strength_extensive=True)   # 2026-11-15: potential.spherical_extensive_strength
         np.savez_compressed(write_dir, **out)
         self.circular_tidal_field = out
         return out
+
+    def compute_cluster_subhalo_circular_tidal_field(self, potential_dir, host_circular=None,
+                                                     write_dir='circular_tidal_field_subhalo.npz', irreversible=True,
+                                                     use_profile=True, n_points=50, k_density=32, n_inner=200,
+                                                     r_inner_min=1e-4, min_particles=None, n_workers=1):
+        '''
+        Circular-orbit tidal strength with each cluster's own subhalo while it is bound to it, for runs whose
+        potential has subhalo components (SymphonyPotential.construct_potential_subhalo). At snapshots where the
+        cluster is not bound to a subhalo the host value (compute_cluster_circular_tidal_field) is kept.
+
+        Ownership. A cluster's star particle is one of its halo's symlib particles (the first entries of the halo's
+        mode='all' list are its star particles), so the subhalo it is bound to at a snapshot is found with
+        potential.subhalo_ownership -- the rule construct_potential_subhalo used for the same particle: bound
+        (is_bound) to a tracked subhalo inside the host, the subhalo with the fewest bound particles if nested. The
+        cluster is owned by that subhalo only if the potential has a component for it at that snapshot
+        (potential_dir/subhalos/halo_<i>/snap_<k>.ini); otherwise its particle was in the host's multipole and the
+        host value is used. symlib dithers its quantised positions with numpy's global RNG on every read, so
+        particles with binding energy within the dither of zero can be assigned differently than in the build.
+
+        irreversible: once a cluster that has been bound to a subhalo is in the host (stripped, or its subhalo lost
+            its potential), it stays in the host, so ownership does not flicker for clusters near E = 0. Clusters
+            that were bound again after that ('recaptured') are counted in the output.
+
+        Circular orbit about the subhalo. The cluster's energy is its binding energy E_sub from is_bound's last
+        pass (velocity relative to the subhalo's Rockstar velocity, symlib.profile_info potential of the subhalo's
+        bound particles), so E_sub < 0 for every owned cluster. The subhalo's table uses the same potential:
+        potential.circular_table_from_particles on its particles (n_points log-spaced target radii between its
+        innermost and outermost bound particle, k_density neighbours for rho), with its spherical_profile fit
+        (set_spherical_profile, if use_profile) inside r_conv, as for the host (circular_table). The fit is to the
+        subhalo's valid symlib particles, bound or not, as in SymphonyPotential.spherical_profile. R_c is
+        interpolated in log r at E_sub and the tidal strength in log-log at R_c; energies outside the table are
+        clamped (counted in 'clamped_sub'). The l = 0 (spherical) potential is used for any subhalo model, as the
+        host's table is spherical for its multipole.
+
+        host_circular: compute_cluster_circular_tidal_field's output (dict or npz path); defaults to
+            self.circular_tidal_field.
+        min_particles: subhalo_ownership's n_min; defaults to potential_dir/subhalo_model.json's min_particles.
+
+        Saves and returns a dict with the keys of compute_cluster_circular_tidal_field -- r_circ, tidal_strength_circ,
+        inside_r_conv (n_snapshots, n_tracked), in which owned cells hold the subhalo values (r_circ then about the
+        subhalo centre), r_conv, host_profile_type, time, particle_index -- so compute_cluster_masses can use it as
+        circular_tidal_data unchanged, plus:
+            owner          (n_snapshots, n_tracked) int: subhalo used (0 = host, -1 untracked), after irreversible
+            owner_rule     the same before irreversible is applied
+            E_sub, r_circ_sub, tidal_strength_circ_sub, clamped_sub   subhalo values where owner_rule > 0, else NaN
+            r_circ_host, tidal_strength_circ_host                     the host values at every cell
+            n_recaptured_particles, n_recaptured_cells, n_bound_no_potential (cells bound by the rule to a subhalo
+            without a potential at that snapshot)
+        '''
+        import json
+        if self.particle_tracks is None:
+            raise ValueError("No particle tracks found. Run track_clusters() or set_particle_tracks() first.")
+        host = host_circular if host_circular is not None else self.circular_tidal_field
+        if host is None:
+            raise ValueError("No host circular tidal field: run compute_cluster_circular_tidal_field() first.")
+        if isinstance(host, (str, os.PathLike)):
+            host = dict(np.load(host))
+        if not ("tidal_strength_extensive" in host and np.all(host["tidal_strength_extensive"])):
+            raise ValueError("host_circular predates the 2026-11-15 extensive tidal strength (it used max(|lambda_r|, "
+                             "|lambda_t|)); recompute it with compute_cluster_circular_tidal_field() first.")
+        if not np.array_equal(np.asarray(host["particle_index"]), self.particle_indices):
+            raise ValueError("host_circular lists different particles than the particle tracks.")
+        if use_profile and self.spherical_profile is None:
+            raise ValueError("No spherical profiles found. Run set_spherical_profile() first, or use_profile=False.")
+        if min_particles is None:
+            with open(os.path.join(potential_dir, 'subhalo_model.json')) as f:
+                min_particles = int(json.load(f)['subhalo_model']['min_particles'])
+        sub_files = potential.SymphonyPotential._subhalo_snapshot_files(os.path.join(potential_dir, 'subhalos'))
+        has_pot = {(int(os.path.basename(os.path.dirname(p))[5:]), k) for k, p in sub_files}
+        if not has_pot:
+            raise ValueError(f"{potential_dir} has no subhalo potential components.")
+
+        xv = self.particle_tracks
+        n_snap, n_tr = xv.shape[:2]
+        # (halo, position in the halo's particle list) of each tracked particle
+        tags = self.particle_tags.drop_duplicates(subset="particle_index").set_index("particle_index")
+        tags = tags.loc[self.particle_indices]
+        t_halo = tags["halo_index"].to_numpy(dtype=np.int64)
+        t_j = tags["nimbus_index"].to_numpy(dtype=np.int64)
+
+        si = self.interface
+        rs, params, mp = si.rs, si.params, si.mp
+        first_infall = np.asarray(si.hist['first_infall_snap'])
+        sph = self.spherical_profile if use_profile else None
+        snaps = np.flatnonzero(np.any(np.isfinite(xv[:, :, 0]), axis=1))
+
+        def one_snapshot(s):
+            rows = np.flatnonzero(np.isfinite(xv[s, :, 0]))
+            p_all = si.particles.read(int(s), mode='all')
+            ids = np.array([p_all[h]['id'][j] for h, j in zip(t_halo[rows], t_j[rows])], dtype=np.int64)
+            # the tracked positions must be these particles' (up to symlib's position dither)
+            x_now = np.array([p_all[h]['x'][j] for h, j in zip(t_halo[rows], t_j[rows])])
+            dx = np.nanmax(np.abs(x_now - xv[s, rows, :3])) if len(rows) else 0.0
+            if not dx < 1e-2 * max(1.0, float(np.nanmax(np.abs(xv[s, rows, :3])))):
+                raise ValueError(f"snapshot {s}: tracked positions differ from the particles' by {dx:.3g} kpc.")
+            own = potential.subhalo_ownership(p_all, rs, first_infall, s, params, min_particles, only_ids=ids,
+                                              keep_state=True)
+            res = dict(s=s, rows=rows, owner=np.zeros(len(rows), dtype=np.int32), E=np.full(len(rows), np.nan),
+                       rc=np.full(len(rows), np.nan), ts=np.full(len(rows), np.nan),
+                       inside=np.zeros(len(rows), dtype=bool), clamped=np.zeros(len(rows), dtype=bool),
+                       n_no_pot=0)
+            if not len(own['ids']):
+                return res
+            pos = np.searchsorted(own['ids'], ids)
+            pos = np.clip(pos, 0, len(own['ids']) - 1)
+            hit = own['ids'][pos] == ids
+            for i in np.unique(own['owner'][pos[hit]]):
+                m = hit & (own['owner'][pos] == i)
+                if (int(i), int(s)) not in has_pot:
+                    res['n_no_pot'] += int(m.sum())
+                    continue
+                st = own['state'][i]
+                rb = st['r'][st['ok'] & (st['r'] > 0)]
+                r_target = np.logspace(np.log10(rb.min()), np.log10(rb.max()), n_points)
+                tab = potential.circular_table_from_particles(st['r'], st['U'], st['E'], st['ok_used'], mp, r_target,
+                                                              spacing='log', k_density=k_density)
+                table = None if tab is None else _circular_table(
+                    tab['r'], tab['E_circ'], tab['tidal_strength'],
+                    _profile_fit(sph, int(i), int(s)) if sph is not None else None, n_inner, r_inner_min)
+                if table is None:
+                    res['n_no_pot'] += int(m.sum())
+                    continue
+                r, Ec, ts, r_conv, _ = table
+                E = own['E'][pos[m]]
+                log_rc = np.interp(E, Ec, np.log(r))
+                res['owner'][m] = i
+                res['E'][m] = E
+                res['rc'][m] = np.exp(log_rc)
+                res['ts'][m] = potential.interp_log_or_linear(log_rc, np.log(r), ts)
+                res['inside'][m] = np.isfinite(r_conv) & (res['rc'][m] <= r_conv)
+                res['clamped'][m] = (E < Ec[0]) | (E > Ec[-1])
+            return res
+
+        from gchords.parallel import run_chunked
+        chunks = run_chunked(lambda c: [one_snapshot(s) for s in c], snaps, n_workers=n_workers, chunk_size=1,
+                             desc=f"Subhalo circular orbits ({n_workers} workers)...")
+
+        owner_rule = np.full((n_snap, n_tr), -1, dtype=np.int32)
+        E_sub, rc_sub, ts_sub = (np.full((n_snap, n_tr), np.nan) for _ in range(3))
+        inside_sub = np.zeros((n_snap, n_tr), dtype=bool)
+        clamped = np.zeros((n_snap, n_tr), dtype=bool)
+        n_no_pot = 0
+        for res in (r for c in chunks for r in c):
+            s, rows = res['s'], res['rows']
+            owner_rule[s, rows] = res['owner']
+            E_sub[s, rows], rc_sub[s, rows], ts_sub[s, rows] = res['E'], res['rc'], res['ts']
+            inside_sub[s, rows], clamped[s, rows] = res['inside'], res['clamped']
+            n_no_pot += res['n_no_pot']
+
+        # stripping: the first snapshot in the host after having been bound to a subhalo
+        bound = owner_rule > 0
+        stripped = (np.cumsum(bound, axis=0) > 0) & (owner_rule == 0)
+        first_strip = np.where(stripped.any(axis=0), stripped.argmax(axis=0), n_snap)
+        after = np.arange(n_snap)[:, None] >= first_strip[None, :]
+        recaptured = after & bound
+        owner = np.where(recaptured, 0, owner_rule) if irreversible else owner_rule.copy()
+
+        use = owner > 0
+        r_circ = np.where(use, rc_sub, host["r_circ"])
+        ts_circ = np.where(use, ts_sub, host["tidal_strength_circ"])
+        inside = np.where(use, inside_sub, host["inside_r_conv"])
+        out = dict(r_circ=r_circ, tidal_strength_circ=ts_circ, inside_r_conv=inside, r_conv=host["r_conv"],
+                   host_profile_type=host["host_profile_type"], time=host["time"],
+                   particle_index=self.particle_indices, owner=owner, owner_rule=owner_rule, E_sub=E_sub,
+                   r_circ_sub=rc_sub, tidal_strength_circ_sub=ts_sub, clamped_sub=clamped,
+                   r_circ_host=host["r_circ"], tidal_strength_circ_host=host["tidal_strength_circ"],
+                   n_recaptured_particles=int(recaptured.any(axis=0).sum()), n_recaptured_cells=int(recaptured.sum()),
+                   n_bound_no_potential=int(n_no_pot), irreversible=irreversible, min_particles=min_particles)
+        n_owned = int(use.sum())
+        print(f"compute_cluster_subhalo_circular_tidal_field: {n_owned} of {int((owner >= 0).sum())} tracked cells "
+              f"({int(use.any(axis=0).sum())} of {n_tr} particles) use a subhalo circular orbit; "
+              f"{int(clamped[use].sum())} clamped to the table; {out['n_recaptured_particles']} particles recaptured "
+              f"after stripping ({out['n_recaptured_cells']} cells"
+              f"{', kept in the host' if irreversible else ''}); {n_no_pot} cells bound to a subhalo without a "
+              f"potential component.")
+        out['tidal_strength_extensive'] = True
+        np.savez_compressed(write_dir, **out)
+        self.circular_tidal_field = out
+        return out
+
+    def compute_cluster_circular_radius_samples(self, tidal_data, circular_tidal_data=None,
+                                                write_dir='circular_radius_samples.npz'):
+        '''circular_radius_samples (module function), with circular_tidal_data defaulting to
+        self.circular_tidal_field: R_c(E, t) and its tidal strength on every orbit sample of tidal_data.'''
+        circ = circular_tidal_data if circular_tidal_data is not None else self.circular_tidal_field
+        if circ is None:
+            raise ValueError("No circular tidal field: run compute_cluster_circular_tidal_field() first.")
+        return circular_radius_samples(tidal_data, circ, write_dir=write_dir)
 
     def compute_cluster_masses(self, tidal_data, mass_loss_model, write_dir='particles_evolved.csv', integrated=False,
                                circular_tidal_data=None, n_workers=1):
@@ -586,7 +911,16 @@ class GChords(object):
         self.particle_tags["evolved_mass"] = np.zeros(len(self.particle_tags))
 
         if integrated:
-            st = tidal_data["integrated_tidal_field"]
+            # integrated_tidal_field has one entry per particle track (as tidal_field/time do), while particle_tags
+            # has one row per cluster and several clusters can share a tagged particle: map tracks onto clusters.
+            # (Before 2026-11-15 the per-track array was passed as is, which raised a shape mismatch or, if the
+            # lengths happened to match, silently gave clusters the wrong tidal histories.)
+            st_track = np.asarray(tidal_data["integrated_tidal_field"], dtype=float)
+            pos_of = np.array([self.index_to_pos[p] for p in self.particle_tags["particle_index"].values], dtype=int)
+            if len(st_track) <= (pos_of.max() if len(pos_of) else -1):
+                raise ValueError(f"integrated_tidal_field has {len(st_track)} tracks but particle_tags refers to "
+                                 f"track {pos_of.max()}; tidal_data does not match these particle tracks.")
+            st = st_track[pos_of]
             self.particle_tags["evolved_mass"] = mass_loss_model.evolve_mass(initial_mass=self.particle_tags["gc_mass"].values, time=0.0, tidal_strength=st, integrated=True)
         elif n_workers > 1:
             t = tidal_data["time"]
