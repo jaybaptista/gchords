@@ -55,7 +55,7 @@ class NoStellarEvolutionModel(StellarEvolutionMassLossModel):
 
 
 class FiducialRelaxationMassLossModel(RelaxationMassLossModel):
-    """
+    r"""
     Original equation:
     M(t) = \left(M_0^{2/3} - \frac{2A}{3} \int_{t_0}^{t} \sqrt{\frac{\kappa}{3} \lambda (\tau)} d\tau\right)^{3/2}
 
@@ -111,13 +111,24 @@ class MamikonyanRelaxationMassLossModel(RelaxationMassLossModel):
         return -rate
 
 class FiducialMassLossModel(MassLossModel):
-    def __init__(self, kappa=1.0):
+    r'''
+    Mass loss from FiducialRelaxationMassLossModel (no stellar evolution).
+
+    evolve_mass takes time in units of time_unit_gyr (Agama units, as written by compute_cluster_tidal_field) and
+    tidal_strength in Gyr^-2; with integrated=True, tidal_strength is X = \int sqrt(lambda) dt with dt in those same
+    time units. The relaxation model's rate is in Msun / Gyr, so the rate and A are multiplied by time_unit_gyr.
+    Before 2026-12-13 no conversion was applied, i.e. Agama time was treated as Gyr and the mass loss was ~2.3% too
+    strong; FiducialMassLossModel(time_unit_gyr=1.0) reproduces that old behaviour.
+    '''
+    def __init__(self, kappa=1.0, time_unit_gyr=0.97779222):
         super().__init__(relaxation_model=FiducialRelaxationMassLossModel(kappa=kappa), stellar_evolution_model=NoStellarEvolutionModel())
         self.has_closed_form = True
+        self.time_unit_gyr = time_unit_gyr          # Gyr per unit of the integration time t
 
     def evolve_mass(self, initial_mass, time, tidal_strength, integrated=False):
 
-        A = np.sqrt(self.relaxation_model.kappa / 3.0) * (2e5)**(2/3) / 1000
+        # A per unit of the integration time (A in Gyr-based units times time_unit_gyr)
+        A = np.sqrt(self.relaxation_model.kappa / 3.0) * (2e5)**(2/3) / 1000 * self.time_unit_gyr
 
         if integrated:
             # `tidal_strength` is the time-integrated tidal strength
@@ -130,7 +141,8 @@ class FiducialMassLossModel(MassLossModel):
             interpolated_strength = PchipInterpolator(time, tidal_strength)
 
             def dMdt(t, m_cl):
-                return self.relaxation_model.mass_loss_rate(m_cl, interpolated_strength(t))
+                # Msun / Gyr -> Msun per unit of t
+                return self.relaxation_model.mass_loss_rate(m_cl, interpolated_strength(t)) * self.time_unit_gyr
 
             sol = solve_ivp(dMdt, (time[0], time[-1]), [initial_mass], t_eval=[time[-1]])
             return float(sol.y[0][0])
@@ -325,12 +337,13 @@ class CircularOrbitMassLossModel(MassLossModel):
 
     def evolve_mass(self, initial_mass, time, tidal_strength, integrated=False, circular_time=None,
                     circular_tidal_strength=None):
-        '''
+        r'''
         Mass at time[-1] of a cluster of initial_mass at time[0].
 
-        integrated=True: tidal_strength is X = \int omega_tilde dt (dimensionless, time in Gyr), and initial_mass
-        and X may be arrays. Otherwise time / tidal_strength are the orbit's samples (Agama time units, Gyr^-2) and
-        circular_time / circular_tidal_strength the circular-orbit tidal strength at its snapshots.
+        integrated=True: tidal_strength is X = \int omega_tilde dt (dimensionless, with dt in Gyr, i.e. Agama time
+        times time_unit_gyr, as the integrated=False path computes it), and initial_mass and X may be arrays.
+        Otherwise time / tidal_strength are the orbit's samples (Agama time units, Gyr^-2) and circular_time /
+        circular_tidal_strength the circular-orbit tidal strength at its snapshots.
         '''
         if integrated:
             X = np.asarray(tidal_strength, dtype=float)
