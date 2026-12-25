@@ -145,12 +145,14 @@ def interp_log_or_linear(x, xp, fp):
     both = np.where(x <= xp[0], pos[0], np.where(x >= xp[-1], pos[-1], pos[j - 1] & pos[j]))
     return np.where(both, lg, lin)
 
-def profile_circular(r, params, profile_type):
+def profile_circular(r, params, profile_type, return_lambda=False):
     '''
     Circular-orbit energy E_circ(r) = Phi(r) + G M(<r) / (2 r) (km^2/s^2, Phi -> 0 at infinity) and tidal strength
     spherical_extensive_strength(4 pi G rho - 2 G M / r^3) = max(2 G M / r^3 - 4 pi G rho, 0) in Gyr^-2 -- the same
     definitions as SymphonyPotential.circular_energy_radius -- of a spherical_profile fit (PROFILE_EINASTO or
-    PROFILE_NFW).
+    PROFILE_NFW). With return_lambda, the radial Hessian eigenvalue lambda_r = 4 pi G rho - 2 G M / r^3
+    ((km/s/kpc)^2) is returned instead of the tidal strength, so other spherical terms (a disc's monopole) can be
+    added before taking the strength.
     '''
     r = np.asarray(r, dtype=float)
     alpha, Rs, log_rho = params
@@ -163,6 +165,8 @@ def profile_circular(r, params, profile_type):
         raise ValueError(f"profile_type must be PROFILE_EINASTO or PROFILE_NFW, got {profile_type}.")
     G = agama.G
     lam_r = 4 * np.pi * G * rho - 2 * G * M / r**3
+    if return_lambda:
+        return phi + G * M / (2 * r), lam_r
     return phi + G * M / (2 * r), spherical_extensive_strength(lam_r)
 
 def fit_einasto(r, mp, rvir, r_conv, bins=50, p0=(0.18, 10, 5), bounds=((0.175, 0.01, 1.0), (0.185, 50., 10.)),
@@ -1174,3 +1178,119 @@ def circular_table_from_particles(r, U, E, ok, mp, r_target, spacing='log', k_de
 def get_bounded_particles(q, p, subhalo_pos, subhalo_vel, params):
     ok = is_bound(q, p, subhalo_pos, subhalo_vel, params)
     return q[ok], p[ok]
+
+
+class DiskHostPotential(SymphonyPotential):
+    '''
+    A SymphonyPotential plus a time-dependent analytic disc (a gchords.disk.DiskModel, e.g. EDENDisk), for
+    simulations run with an external disc potential (EDEN). The particles already respond to the disc, so the dark
+    matter is fitted exactly as for Symphony -- construct_potential (host multipole) or construct_potential_subhalo
+    (host multipole + subhalo potentials) -- and the disc is added on top, never fitted.
+
+    Recommended settings, from the EDEN force tests (Halo023 and the 45 base hosts at z = 0, against direct summation
+    and a falcON tree; ~/eden_test/HANDOFF.md): host lmax >= 4 with symmetry 'None' (median force error 1.5-3% out to
+    R_vir; axisymmetric or lmax 0 fits are 7-15% off, since the halo is triaxial), and multipole subhalos with lmax 2
+    (MultipoleSubhaloModel), which cut the error around subhalos from 78% to 12% at 0.1 r_vir,sub and are better
+    than spherical subhalos at every particle number.
+
+    The disc is written into write_dir/potential.ini after the dark-matter sections, below the line DISK_MARKER, as
+    one [Potential disk_<i>] section per component with agama's orientation and time-dependent scale modifiers
+    (scale table in write_dir/disk_scale.txt, description in write_dir/disk.json). Every tidal field evaluated from
+    self.phi (e.g. GChords.compute_cluster_tidal_field) includes it. The section is (re)written whenever this class
+    is constructed on, or builds, a potential dir, and only if its text changed; the files are replaced atomically.
+
+    circular_energy_radius adds the disc's exact spherical average (DiskModel.monopole) to the particle table, so
+    the circular-orbit mass loss sees it too (GChords must be given the same disc, which EDENInterface does). The
+    dark-matter-only table is kept as circular_energy_radius_dm.npz. spherical_profile fits only the dark matter;
+    GChords.circular_table adds the disc to the fit inside r_conv.
+    '''
+    DISK_MARKER = '# --- analytic disc (gchords.disk.DiskModel); everything below is rewritten by DiskHostPotential ---'
+
+    def __init__(self, interface, write_dir, disk=None):
+        self.disk = disk if disk is not None else getattr(interface, 'disk', None)
+        if self.disk is None:
+            raise ValueError("DiskHostPotential needs a DiskModel (disk=..., or an interface with .disk).")
+        super().__init__(interface, write_dir)
+        if self.potential_exists:
+            self._attach_disk()
+
+    @staticmethod
+    def _write_if_changed(path, text):
+        if os.path.exists(path):
+            with open(path) as f:
+                if f.read() == text:
+                    return False
+        tmp = f"{path}.tmp{os.getpid()}"
+        with open(tmp, 'w') as f:
+            f.write(text)
+        os.replace(tmp, path)
+        return True
+
+    def _attach_disk(self):
+        import json
+        ini = os.path.join(self.write_dir, 'potential.ini')
+        with open(ini) as f:
+            text = f.read()
+        base = text.split(self.DISK_MARKER)[0].rstrip() + '\n\n'
+        cosmo = self.interface.cosmology
+        self._write_if_changed(os.path.join(self.write_dir, 'disk_scale.txt'), self.disk.scale_table_text(cosmo))
+        self._write_if_changed(os.path.join(self.write_dir, 'disk.json'),
+                               json.dumps(self.disk.describe(), indent=2, default=str) + '\n')
+        self._write_if_changed(ini, base + self.DISK_MARKER + '\n' + self.disk.ini_sections())
+        self.phi = agama.Potential(file=ini)
+
+    def dark_matter_potential(self):
+        '''The dark-matter part of potential.ini alone (everything above DISK_MARKER), as an agama Potential.'''
+        ini = os.path.join(self.write_dir, 'potential.ini')
+        with open(ini) as f:
+            base = f.read().split(self.DISK_MARKER)[0]
+        tmp = os.path.join(self.write_dir, f'potential_dm.tmp{os.getpid()}.ini')
+        with open(tmp, 'w') as f:
+            f.write(base)
+        try:
+            return agama.Potential(file=tmp)
+        finally:
+            os.remove(tmp)
+
+    def construct_potential(self, *args, **kwargs):
+        super().construct_potential(*args, **kwargs)
+        if self.potential_exists:
+            self._attach_disk()
+
+    def construct_potential_subhalo(self, *args, **kwargs):
+        super().construct_potential_subhalo(*args, **kwargs)
+        if self.potential_exists:
+            self._attach_disk()
+
+    def circular_energy_radius(self, *args, file_name='circular_energy_radius.npz', overwrite=False, **kwargs):
+        '''
+        SymphonyPotential.circular_energy_radius (written to circular_energy_radius_dm.npz) plus the disc's
+        spherical average at each table radius and snapshot (DiskModel.monopole, evaluated at the snapshot's scale
+        factor): U, E and E_circ gain Phi0, K_circ gains r dPhi0/dr / 2, M_enc the disc mass inside r, lambda_r
+        d2Phi0/dr2, lambda_t dPhi0/dr / r, and tidal_strength is recomputed from the total lambda_r. The table's
+        particles are the same as in the dark-matter table (chosen as bound in the dark-matter potential). Saved
+        with disk_included=True and the disc description (disk, a JSON string).
+        '''
+        import json
+        path = os.path.join(self.write_dir, file_name)
+        if os.path.exists(path) and not overwrite:
+            out = dict(np.load(path))
+            if not out.get('disk_included', False):
+                raise ValueError(f"{path} has no disc; recompute it with overwrite=True.")
+            print(f"{path} already exists. Use `overwrite=True` to recompute it.")
+            return out
+        base, ext = os.path.splitext(file_name)
+        dm = SymphonyPotential.circular_energy_radius(self, *args, file_name=f'{base}_dm{ext}', overwrite=overwrite,
+                                                      **kwargs)
+        out = {k: np.array(v) for k, v in dm.items()}
+        r = out['r']
+        a = np.broadcast_to(np.asarray(out['scale_factor'], dtype=float)[:, None], r.shape)
+        mono = self.disk.monopole(r, a)
+        for key, term in (('U', 'phi'), ('E', 'phi'), ('E_circ', 'phi'), ('E_circ', 'k_circ'), ('K_circ', 'k_circ'),
+                          ('M_enc', 'm_enc'), ('lambda_r', 'lambda_r'), ('lambda_t', 'lambda_t')):
+            out[key] = out[key] + mono[term]
+        out['tidal_strength'] = spherical_extensive_strength(out['lambda_r'])
+        out['disk_included'] = True
+        out['disk'] = json.dumps(self.disk.describe(), default=str)
+        np.savez_compressed(path, **out)
+        return out

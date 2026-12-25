@@ -24,12 +24,15 @@ def _profile_fit(sph, halo, snapshot):
     return params, ptype, r_conv
 
 
-def _circular_table(r_tab, Ec_tab, ts_tab, fit=None, n_inner=200, r_inner_min=1e-4):
+def _circular_table(r_tab, Ec_tab, ts_tab, fit=None, n_inner=200, r_inner_min=1e-4, extra=None):
     '''
     (r, E_circ, tidal_strength, r_conv, profile_type) from a particle circular-orbit table, as described in
     GChords.circular_table: r increasing, E_circ sorted separately and matched by rank (monotonic), and, if fit =
     (params, profile_type, r_conv) is given, the fit's E_circ (shifted to the particle table's at r_conv) and tidal
     strength at r <= r_conv. None if fewer than 2 usable table points.
+
+    extra: optional callable r -> (dE_circ, dlambda_r), a further spherical potential (a disc's monopole) added to
+    the fit before its E_circ is matched and its tidal strength taken. The particle table must already include it.
     '''
     r_tab, Ec_tab, ts_tab = (np.asarray(a, dtype=float) for a in (r_tab, Ec_tab, ts_tab))
     # ts = 0 (compressive) radii are kept: dropping them would also drop their E_circ from the table
@@ -45,7 +48,13 @@ def _circular_table(r_tab, Ec_tab, ts_tab, fit=None, n_inner=200, r_inner_min=1e
     if fit is not None:
         params, ptype, r_conv = fit
         r_in = np.logspace(np.log10(min(r_inner_min, r_conv / 1e3)), np.log10(r_conv), n_inner)
-        Ec_in, ts_in = potential.profile_circular(r_in, params, ptype)
+        if extra is None:
+            Ec_in, ts_in = potential.profile_circular(r_in, params, ptype)
+        else:
+            Ec_in, lam_in = potential.profile_circular(r_in, params, ptype, return_lambda=True)
+            dE, dlam = extra(r_in)
+            Ec_in = Ec_in + dE
+            ts_in = potential.spherical_extensive_strength(lam_in + dlam)
         # match the fit's E_circ to the particle table's at r_conv
         Ec_in += np.interp(np.log(r_conv), np.log(r), Ec) - Ec_in[-1]
         out = r > r_conv
@@ -154,6 +163,17 @@ class GChords(object):
         self.particle_energies = None
         self.circular_tidal_field = None
         self.spherical_profile = None
+        # analytic disc of the host (gchords.disk.DiskModel), e.g. EDENInterface.disk. When set, particle energies
+        # and the circular-orbit tables include its spherical average (DiskModel.monopole); the circular energy table
+        # must then come from DiskHostPotential.circular_energy_radius.
+        self.disk = getattr(interface, 'disk', None)
+        self.particle_energies_disk = None
+
+    def _disk_potential(self, x, snapshot):
+        '''Spherically averaged disc potential (km^2/s^2) at host-centric positions x at snapshot; 0 without a disc.'''
+        if self.disk is None:
+            return 0.0
+        return self.disk.monopole(np.linalg.norm(x, axis=1), self.interface.scale_factors[snapshot])['phi']
 
     def set_particle_tags(self, particle_tags):
         self.particle_tags = particle_tags
@@ -166,6 +186,8 @@ class GChords(object):
         self.index_to_pos = particle_tracks['mapping'].item()
         # specific energy in km^2/s^2 (None for particles.npz files written before energies were tracked)
         self.particle_energies = particle_tracks['energy'] if 'energy' in particle_tracks else None
+        self.particle_energies_disk = (bool(particle_tracks['energy_disk_included'])
+                                       if 'energy_disk_included' in particle_tracks else False)
 
     def set_circular_energy_radius(self, circ_er):
         '''
@@ -446,7 +468,7 @@ class GChords(object):
                     p_host = self.interface.particles.read(snapshot, mode="all", halo=0)
                     U = potential.host_potential_at(
                         self.interface.params, p_host["x"], p_host["ok"], data[snapshot, rows, :3]
-                    )
+                    ) + self._disk_potential(data[snapshot, rows, :3], snapshot)
                     E[snapshot, rows] = np.sum(data[snapshot, rows, 3:]**2, axis=1) / 2 + U
 
         self.particle_tracks = data
@@ -454,7 +476,9 @@ class GChords(object):
         out = dict(xv=data, particle_index=indices, mapping=self.index_to_pos)
         if energy:
             self.particle_energies = E
+            self.particle_energies_disk = self.disk is not None
             out["energy"] = E
+            out["energy_disk_included"] = self.disk is not None
         np.savez_compressed(write_dir, **out)
 
     def compute_particle_energies(self, write_dir=None):
@@ -476,10 +500,13 @@ class GChords(object):
             rows = np.flatnonzero(np.isfinite(xv[snapshot, :, 0]))
             p_host = self.interface.particles.read(snapshot, mode="all", halo=0)
             U = potential.host_potential_at(self.interface.params, p_host["x"], p_host["ok"], xv[snapshot, rows, :3])
+            U = U + self._disk_potential(xv[snapshot, rows, :3], snapshot)
             E[snapshot, rows] = np.sum(xv[snapshot, rows, 3:]**2, axis=1) / 2 + U
         self.particle_energies = E
+        self.particle_energies_disk = self.disk is not None
         if write_dir is not None:
-            np.savez_compressed(write_dir, energy=E, particle_index=self.particle_indices)
+            np.savez_compressed(write_dir, energy=E, particle_index=self.particle_indices,
+                                energy_disk_included=self.disk is not None)
         return E
 
     def find_unique_particles(self):
@@ -631,7 +658,14 @@ class GChords(object):
         # the strength is recomputed from lambda_r, so files written before the 2026-11-15 change (which stored
         # max(|lambda_r|, |lambda_t|) as tidal_strength) give the extensive strength too
         ts = potential.spherical_extensive_strength(self.circEr["lambda_r"][j])
-        return _circular_table(self.circEr["r"][j], self.circEr["E_circ"][j], ts, fit, n_inner, r_inner_min)
+        extra = None
+        if self.disk is not None:
+            a = self.interface.scale_factors[snapshot]
+
+            def extra(r):
+                m = self.disk.monopole(r, a)
+                return m['phi'] + m['k_circ'], m['lambda_r']
+        return _circular_table(self.circEr["r"][j], self.circEr["E_circ"][j], ts, fit, n_inner, r_inner_min, extra)
 
     def compute_cluster_circular_tidal_field(self, write_dir='circular_tidal_field.npz', use_profile=True,
                                              n_inner=200, r_inner_min=1e-4):
@@ -661,6 +695,14 @@ class GChords(object):
         if use_profile and self.spherical_profile is None:
             raise ValueError("No spherical profiles found. Run set_spherical_profile() first, "
                              "or pass use_profile=False to use the particle table at every radius.")
+        has_disk = self.disk is not None
+        if bool(self.circEr.get("disk_included", False)) != has_disk:
+            raise ValueError(f"The circular energy table {'lacks' if has_disk else 'includes'} a disc but GChords "
+                             f"{'has' if has_disk else 'has no'} disc: use DiskHostPotential.circular_energy_radius "
+                             "for a disc host and SymphonyPotential's otherwise.")
+        if self.particle_energies_disk is not None and self.particle_energies_disk != has_disk:
+            raise ValueError("The particle energies were computed " + ("without" if has_disk else "with") +
+                             " the disc; recompute them (compute_particle_energies) with the same disc.")
 
         E = self.particle_energies
         n_snap = E.shape[0]
