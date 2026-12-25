@@ -630,34 +630,47 @@ class AgamaPotential(Potential):
         ini = os.path.join(self.write_dir, 'potential.ini') if self.write_dir else None
         if not ini or not os.path.exists(ini):
             raise ValueError("Regularisation needs a potential read from write_dir/potential.ini.")
-        centers = []
         with open(ini) as f:
-            for line in f:
-                line = line.strip()
-                if line.startswith('[Potential'):
-                    centers.append(None)
-                elif line.startswith('center=') and centers:
-                    centers[-1] = line.split('=', 1)[1].strip()
+            centers = self._section_centers(f.read())
         n = len(self.phi) if hasattr(self.phi, '__len__') else 1
-        if n != len(centers):
-            raise ValueError(f"{ini} has {len(centers)} [Potential] sections but the potential has {n} components.")
         comps = [self.phi[j] for j in range(n)] if n > 1 else [self.phi]
+        centers = self._match_components(centers, n, ini)
         table = []
         for comp, c in zip(comps, centers):
             probe = None
-            if c is not None:
+            if c is False:
+                probe = False      # never regularised (e.g. an analytic disc), evaluated at x
+            elif c is not None:
                 path = c if os.path.isabs(c) else os.path.join(self.write_dir, c)
                 probe = agama.Potential(type='Plummer', mass=1.0, scaleRadius=self._PROBE_B, center=path)
             table.append((comp, probe))
         self._components = table
         return table
 
+    @staticmethod
+    def _section_centers(text):
+        '''center= value (None if absent) of every [Potential ...] section of a potential.ini text, in order.'''
+        centers = []
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith('[Potential'):
+                centers.append(None)
+            elif line.startswith('center=') and centers:
+                centers[-1] = line.split('=', 1)[1].strip()
+        return centers
+
+    def _match_components(self, centers, n, ini):
+        '''centers, one per agama component (n of them); raises if the ini sections and components disagree.'''
+        if n != len(centers):
+            raise ValueError(f"{ini} has {len(centers)} [Potential] sections but the potential has {n} components.")
+        return centers
+
     def component_centers(self, t):
         '''(n_components, N, 3) centre of every component at agama times t (zeros for the host).'''
         t = np.atleast_1d(np.asarray(t, dtype=float))
         out = []
         for _, probe in self._component_table():
-            if probe is None:
+            if probe is None or probe is False:
                 out.append(np.zeros((len(t), 3)))
             else:
                 f = np.atleast_2d(probe.force(np.zeros((len(t), 3)), t=t))
@@ -669,6 +682,9 @@ class AgamaPotential(Potential):
         reg = self.regularization
         d = np.zeros((len(x), 6))
         for comp, probe in self._component_table():
+            if probe is False:
+                d += np.atleast_2d(comp.eval(x, der=True, t=t))
+                continue
             if probe is None:
                 if reg.include_host:
                     d += np.atleast_2d(comp.eval(reg.displace(x, t), der=True, t=t))
@@ -1423,11 +1439,11 @@ class DiskHostPotential(SymphonyPotential):
     '''
     DISK_MARKER = '# --- analytic disc (gchords.disk.DiskModel); everything below is rewritten by DiskHostPotential ---'
 
-    def __init__(self, interface, write_dir, disk=None):
+    def __init__(self, interface, write_dir, disk=None, regularization=None):
         self.disk = disk if disk is not None else getattr(interface, 'disk', None)
         if self.disk is None:
             raise ValueError("DiskHostPotential needs a DiskModel (disk=..., or an interface with .disk).")
-        super().__init__(interface, write_dir)
+        super().__init__(interface, write_dir, regularization=regularization)
         if self.potential_exists:
             self._attach_disk()
 
@@ -1455,6 +1471,23 @@ class DiskHostPotential(SymphonyPotential):
                                json.dumps(self.disk.describe(), indent=2, default=str) + '\n')
         self._write_if_changed(ini, base + self.DISK_MARKER + '\n' + self.disk.ini_sections())
         self.phi = agama.Potential(file=ini)
+        self._components = None
+
+    def _match_components(self, centers, n, ini):
+        '''
+        The disc sections (below DISK_MARKER) share one orientation and scale modifier, and agama may read them as
+        one tilted composite component or as one component each. Map the sections above the marker one to one and
+        whatever components remain to the disc, which a RegularizationScheme never regularises (False).
+        '''
+        with open(ini) as f:
+            base = f.read().split(self.DISK_MARKER)[0]
+        n_dm = len(self._section_centers(base))
+        if self.DISK_MARKER not in open(ini).read():
+            return super()._match_components(centers, n, ini)
+        if not 1 <= n - n_dm <= len(centers) - n_dm:
+            raise ValueError(f"{ini}: {n_dm} dark-matter sections and {len(centers) - n_dm} disc sections, but the "
+                             f"potential has {n} components.")
+        return centers[:n_dm] + [False] * (n - n_dm)
 
     def dark_matter_potential(self):
         '''The dark-matter part of potential.ini alone (everything above DISK_MARKER), as an agama Potential.'''
