@@ -186,3 +186,44 @@ class SymphonyInterface(Interface):
         else:
             print('no LMC found')
             return None
+
+class EDENInterface(SymphonyInterface):
+    '''
+    SymphonyInterface for the EDEN Milky Way zoom-ins (symlib suites EDEN_MilkyWay_8K / _16K; arXiv:2408.01487),
+    which were run with an analytic, growing disc potential (gchords.disk.EDENDisk) about the host.
+
+    - read_um is always False: EDEN has no um/ folder, so infall stellar masses come from gchords'
+      UniverseMachineMStarFit at each halo's first infall and mpeak (as for SymphonyMilkyWayHR). Only the subhalos'
+      stellar masses enter the GC model; the host's M*(z) is only used for the disc.
+    - self.disk is the EDENDisk read from the EDEN code checkout eden_dir (props/halo_props_<num>_8K.h for HALO_J,
+      START_A and FORCE_A; um_sfh/Halo<num>8_{Z,Mstar}.txt for the UniverseMachine M*(z) of the host). Pass it, or
+      this interface, to DiskHostPotential; GChords picks it up from the interface.
+    - self.host_mstar_um(a): the host M*(a) EDEN used, for comparison with the fit.
+
+    Only the base runs are supported: the '_m' (x2.5 disc) and '_gas' (NeutralUniverseMachine gas disc) variants
+    raise ValueError.
+    '''
+
+    def __init__(self, sim_dir, eden_dir, resolution='8K', um_scatter=0.2, um_seed=0, **kwargs):
+        kwargs.pop('read_um', None)
+        super().__init__(sim_dir, read_um=False, **kwargs)
+        # SymphonyInterface(read_um=False) draws the fit's log-normal scatter from UniverseMachineMStarFit's default
+        # rng, which is created unseeded at import, so the infall M* (and the GC occupation) differ between runs and
+        # between pipeline steps. Redraw them here, vectorised, from a seeded generator.
+        mpeaks = np.asarray(self.hist["mpeak"], dtype=float)
+        infall_z = 1 / self.scale_factors[self.hist["first_infall_snap"]] - 1
+        fit = UniverseMachineMStarFit(scatter=um_scatter, rng=np.random.default_rng(um_seed))
+        self.infall_properties["stellar_mass"] = fit.m_star(mpeaks, infall_z)
+        self.um_scatter, self.um_seed = um_scatter, um_seed
+        from .disk import EDENDisk
+        halo = os.path.basename(os.path.normpath(sim_dir))
+        if not halo[4:].isdigit():
+            raise ValueError(f"EDENInterface supports the base EDEN runs only, got {halo} (variants _m, _gas, ...)")
+        self.halo_name = halo
+        self.disk = EDENDisk.from_eden_dir(eden_dir, halo, resolution=resolution)
+        if self.disk.meta.get('tot_snap') not in (None, len(self.scale_factors)):
+            print(f"EDENInterface: props TOT_SNAP {self.disk.meta['tot_snap']} != {len(self.scale_factors)} snapshots")
+
+    def host_mstar_um(self, a=None):
+        '''EDEN's host M*(a) (Msun; UniverseMachine, um_sfh), at a (default: every snapshot).'''
+        return self.disk.mstar(self.scale_factors if a is None else a)
