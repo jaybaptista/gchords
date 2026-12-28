@@ -478,6 +478,138 @@ class SchechterGCMF(PowerLawGCMF):
         return ["beta", "m_c", "m_min", "m_max", "ml_model"]
 
 
+class SchechterLognormalGCMF(GCLuminosityFunction):
+    """
+    Schechter-to-lognormal blend GCMF with a single shape parameter ``t``.
+
+    The mass function is defined by a geometric interpolation between a Schechter
+    function and a lognormal in log space, in dN/dlnM:
+
+        ln psi(M; t) = (1 - t) ln psi_Schechter(M) + t ln psi_lognormal(M) + const
+
+        psi_Schechter(M) = M^(1 - beta) exp(-M / m_c)
+        psi_lognormal(M) = exp[-(ln(M / m_p))^2 / (2 s^2)],   s = sigma_dex * ln(10)
+
+    - t = 0 recovers ``SchechterGCMF`` (dN/dM ∝ M^-beta exp(-M / m_c)).
+    - t = 1 is a lognormal GCMF with peak ``m_p`` and width ``sigma_dex`` (dex).
+    - 0 < t < 1: the quadratic term turns the low-mass power law over, while the
+      exponential cutoff still shapes the high-mass end. The peak of the blend sits
+      below ``m_p`` by an amount that depends on t and s.
+
+    Defaults
+    --------
+    beta = 2: the observed young-cluster slope (Zhang & Fall 1999; Portegies Zwart et al.
+    2010). Lensed JWST clusters give beta = -1.89 (+0.13/-0.12) above 2e6 Msun
+    (Claeyssens et al. 2026), consistent with this.
+
+    m_p = 10**5.22, sigma_dex = 0.33 are the medians of the parameter priors in
+    ``FlexibleMassLightRatioGCLF`` (they are not a published fit). Per the gchords author,
+    the mass-to-light distribution used with them (``GChordsMassLightRatioModel``) is based
+    on the Baumgardt Galactic GC catalog, which lists V-band M/L for 165 Milky Way clusters
+    (https://people.smp.uq.edu.au/HolgerBaumgardt/globular/parameter.html; V magnitudes
+    from Baumgardt et al. 2020, distances mostly Baumgardt & Vasiliev 2021). For comparison, the classic z=0 GCMF turns
+    over near 2e5 Msun with sigma(logM) ~ 0.5 (Fall & Zhang 2001; Jordan et al. 2007:
+    M_TO = 2.2e5 Msun in bright Virgo galaxies; Harris 2001 Gaussian GCLF, quoted in
+    Jordan et al. 2007 eq. 11, mu_V = -7.4, sigma_V = 1.15 mag).
+
+    m_c = 6.3e6 is a placeholder: roughly 2.1 times the Jordan et al. (2007) giant-elliptical
+    cutoff of 3.0e6 Msun, the rescaling that Choksi & Gnedin (2019) quote for the Johnson
+    et al. (2017) refit of the Virgo data. It is NOT a value read from Johnson et al.
+    (2017). The lensed JWST clusters do not constrain m_c: Claeyssens et al. (2026) find
+    an unconverged Schechter cutoff (log m_c = 8.14), and Hoyer & Laporte (2026) find m_c
+    unconstrained in a re-analysis of the same sample. Set it explicitly.
+
+    References
+    ----------
+    Zhang & Fall 1999, ApJ, 527, L81, arXiv:astro-ph/9911229
+    Fall & Zhang 2001, ApJ, 561, 751, arXiv:astro-ph/0107298
+    Jordan et al. 2007, ApJS, 171, 101, arXiv:astro-ph/0702496
+    Portegies Zwart, McMillan & Gieles 2010, ARA&A, 48, 431, arXiv:1002.1961
+    Choksi & Gnedin 2019, MNRAS, 486, 331, arXiv:1810.01888
+    Claeyssens et al. 2026, arXiv:2601.16281
+    Hoyer & Laporte 2026, arXiv:2612.17017
+    """
+
+    def __init__(
+        self,
+        t=0.5,
+        beta=2.0,
+        m_c=6.3e6,
+        m_p=10**5.22,
+        sigma_dex=0.33,
+        m_min=1e4,
+        m_max=1e8,
+        ml_model=None,
+        n_grid=4096,
+        seed=None,
+    ):
+        super().__init__(seed=seed)
+        if not 0.0 <= t <= 1.0:
+            raise ValueError("t must be in [0, 1]")
+        if sigma_dex <= 0:
+            raise ValueError("sigma_dex must be positive")
+
+        self.t = t
+        self.beta = beta
+        self.m_c = m_c
+        self.m_p = m_p
+        self.sigma_dex = sigma_dex
+        self.m_min = m_min
+        self.m_max = m_max
+        self.ml_model = ml_model if ml_model is not None else GChordsMassLightRatioModel()
+        self.n_grid = n_grid
+
+        self.set_sampler()
+
+    def var_names(self):
+        return ["t", "beta", "m_c", "m_p", "sigma_dex", "m_min", "m_max", "ml_model"]
+
+    def set_halo_mass(self, halo_mass, seed=None):
+        pass
+
+    def log_dn_dlnm(self, m):
+        """Unnormalized ln(dN/dlnM) at mass m (Msun)."""
+        m = np.asarray(m, dtype=float)
+        s = self.sigma_dex * np.log(10.0)
+        ln_sch = -(self.beta - 1.0) * np.log(m / self.m_c) - m / self.m_c
+        ln_ln = -0.5 * (np.log(m / self.m_p) / s) ** 2
+        return (1.0 - self.t) * ln_sch + self.t * ln_ln
+
+    def set_sampler(self):
+        # tabulate the CDF in ln(M) on [m_min, m_max]
+        ln_m = np.linspace(np.log(self.m_min), np.log(self.m_max), self.n_grid)
+        m = np.exp(ln_m)
+        log_psi = self.log_dn_dlnm(m)
+        dn_dlnm = np.exp(log_psi - np.max(log_psi))
+        cdf = cumulative_trapezoid(dn_dlnm, ln_m, initial=0.0)
+        norm_const = cdf[-1]
+        cdf /= norm_const
+
+        self._ln_m_grid = ln_m
+        self._pdf_lnm = dn_dlnm / norm_const
+        self.mean_mass = _trapezoid(m * dn_dlnm, ln_m) / norm_const
+
+        # np.unique guards against flat CDF segments where the tails underflow
+        cdf_u, idx = np.unique(cdf, return_index=True)
+        ln_icdf = interp1d(cdf_u, ln_m[idx])
+        self.icdf = lambda u: np.exp(ln_icdf(u))
+
+    def pdf_lnm(self, m):
+        """Normalized dN/dlnM (integrates to 1 over [m_min, m_max])."""
+        return np.interp(np.log(m), self._ln_m_grid, self._pdf_lnm, left=0.0, right=0.0)
+
+    def sample(self, n_draws, return_L=False, **kwargs):
+        u = np.random.uniform(0, 1, size=n_draws)
+        masses = self.icdf(u)
+
+        if return_L:
+            log_ml = self.ml_model.sample(n_draws)
+            luminosities = masses / (10**log_ml)
+            return masses, luminosities
+
+        return masses
+
+
 """
 Occupation models
 """
