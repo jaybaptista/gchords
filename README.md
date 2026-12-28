@@ -23,7 +23,7 @@ There are additional classes that facilitate the evolution of the GC systems:
     `compute_cluster_masses` uses the profile to add `mean_sb_v`, the present-day mean V-band surface brightness inside the half-light radius, as the last column of the catalog.
 - `SelectionFunction`: a class that selects the detectable GCs. Available models:
     - `SimpleGaiaSelectionFunction`: total apparent magnitude brighter than G=21.
-    - `VBandSelectionFunction`: V-band light inside the half-light radius brighter than `mag_limit` (default 21), and `mean_sb_v` brighter than `sb_limit` (default 26 mag/arcsec²).
+    - `VBandSelectionFunction`: V-band light inside the half-light radius brighter than `mag_limit` (default 21), and `mean_sb_v` brighter than `sb_limit` (default 27 mag/arcsec², which keeps all 58 known accreted Milky Way GCs).
 - `Potential`: a class that uses the particle tracking data in the `Interface` to produce a time-evolving potential and evaluate tidal fields.
 - `MassLossModel`: a class that defines how a cluster loses mass.
 

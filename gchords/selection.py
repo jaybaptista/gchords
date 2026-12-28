@@ -186,13 +186,14 @@ class VBandSelectionFunction(SimpleGaiaSelectionFunction):
     1. the apparent magnitude of the light inside the projected half-light radius is brighter than mag_limit.
        Half of the light is inside, so this is the total magnitude + 0.75 and does not depend on GC size.
     2. the mean surface brightness inside the same radius (mean_sb_v, from compute_cluster_masses()) is
-       brighter than sb_limit [mag/arcsec^2]. The default keeps 57 of the 58 known accreted Milky Way GCs.
+       brighter than sb_limit [mag/arcsec^2]. The default (27) keeps all 58 known accreted
+       Milky Way GCs; the faintest is AM 4, at 26.64.
 
     Extinction is not included. Set either limit to np.inf to turn it off.
     '''
     required_fields = SimpleGaiaSelectionFunction.required_fields + ["gc_rhalf", "mean_sb_v"]
 
-    def __init__(self, frame=None, dist_cut=300.0, r_gc_cut=12.0, mag_limit=21.0, sb_limit=26.0, lat_cut=10.0, seed=None):
+    def __init__(self, frame=None, dist_cut=300.0, r_gc_cut=12.0, mag_limit=21.0, sb_limit=27.0, lat_cut=10.0, seed=None):
         super().__init__(frame, dist_cut=dist_cut, r_gc_cut=r_gc_cut, lat_cut=lat_cut, seed=seed)
         self.mag_limit = mag_limit
         self.sb_limit = sb_limit
