@@ -4,6 +4,8 @@ import pandas as pd
 import astropy.units as u
 import astropy.coordinates as coord
 
+from gchords.size import M_SUN_V
+
 '''
 Makes mock selections and generates a CSV of observable properties for the selected particles.
 '''
@@ -123,6 +125,10 @@ class SimpleGaiaSelectionFunction(SelectionFunction):
         # distance in kpc
         return M_G + 5 * np.log10(distance * 100)
 
+    def is_detectable(self, particles, luminosity, distance):
+        app_g = self.get_apparent_g(self.get_gaia_g(luminosity), distance)
+        return app_g < self.gaia_g_limit
+
     def select_particles(self, particles, rotate=False):
         self.check_required_fields(particles)
 
@@ -132,7 +138,7 @@ class SimpleGaiaSelectionFunction(SelectionFunction):
         r_gc = self.get_galactocentric_radius(particles)
         distance, ra, dec = self.get_heliocentric_distance(particles)
         luminosity = self.get_final_luminosity(particles)
-        app_g = self.get_apparent_g(self.get_gaia_g(luminosity), distance)
+        detectable = self.is_detectable(particles, luminosity, distance)
 
         galactic_b = coord.SkyCoord(ra=ra * u.deg, dec=dec * u.deg, frame="icrs").galactic.b.deg
 
@@ -140,7 +146,7 @@ class SimpleGaiaSelectionFunction(SelectionFunction):
             (~particles["is_bound"].values)
             & (r_gc >= self.r_gc_cut)
             & (distance <= self.dist_cut)
-            & (app_g < self.gaia_g_limit)
+            & detectable
             & (np.abs(galactic_b) >= self.lat_cut)
         )
 
@@ -156,11 +162,48 @@ class SimpleGaiaSelectionFunction(SelectionFunction):
         distance, _, _ = self.get_heliocentric_distance(selected)
         luminosity = self.get_final_luminosity(selected)
 
-        return pd.DataFrame(
+        survey = pd.DataFrame(
             {
                 "distance": distance,
                 "progenitor_halo": selected["halo_index"].values,
                 "luminosity": luminosity.values,
                 "mass": selected["evolved_mass"].values,
             }
+        )
+
+        if "mean_sb_v" in selected.columns:
+            survey["rhalf"] = selected["gc_rhalf"].values
+            survey["mean_sb_v"] = selected["mean_sb_v"].values
+
+        return survey
+
+
+class VBandSelectionFunction(SimpleGaiaSelectionFunction):
+    '''
+    As SimpleGaiaSelectionFunction, but detectability is set in the V band, for GCs that are not resolved
+    into stars. A GC is detectable if both are true:
+
+    1. the apparent magnitude of the light inside the projected half-light radius is brighter than mag_limit.
+       Half of the light is inside, so this is the total magnitude + 0.75 and does not depend on GC size.
+    2. the mean surface brightness inside the same radius (mean_sb_v, from compute_cluster_masses()) is
+       brighter than sb_limit [mag/arcsec^2]. The default (27) keeps all 58 known accreted
+       Milky Way GCs; the faintest is AM 4, at 26.64.
+
+    Extinction is not included. Set either limit to np.inf to turn it off.
+    '''
+    required_fields = SimpleGaiaSelectionFunction.required_fields + ["gc_rhalf", "mean_sb_v"]
+
+    def __init__(self, frame=None, dist_cut=300.0, r_gc_cut=12.0, mag_limit=21.0, sb_limit=27.0, lat_cut=10.0, seed=None):
+        super().__init__(frame, dist_cut=dist_cut, r_gc_cut=r_gc_cut, lat_cut=lat_cut, seed=seed)
+        self.mag_limit = mag_limit
+        self.sb_limit = sb_limit
+
+    def get_half_light_v(self, luminosity, distance):
+        # distance in kpc
+        with np.errstate(divide="ignore"):
+            return M_SUN_V - 2.5 * np.log10(0.5 * np.asarray(luminosity)) + 5 * np.log10(distance * 100)
+
+    def is_detectable(self, particles, luminosity, distance):
+        return (self.get_half_light_v(luminosity, distance) < self.mag_limit) & (
+            particles["mean_sb_v"].values < self.sb_limit
         )

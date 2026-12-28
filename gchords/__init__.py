@@ -1,6 +1,7 @@
 from .gchords import *
 from .interface import *
 from .sampler import *
+from .size import *
 from .evolve import *
 from .tag import *
 from .potential import *
