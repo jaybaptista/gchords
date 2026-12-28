@@ -101,9 +101,13 @@ class ValcinAgeModel(AgeModel):
     p(t_form) derived from ages in Valcin+2025, parameterized as a Gaussian
     in cosmic time truncated to [0, t_max].
     (source: https://arxiv.org/abs/2503.19481)
+
+    mu and sigma are MCMC posterior medians for the 21 accreted GCs. sigma is the
+    intrinsic scatter: the fit includes the age errors (see
+    gchords_modeling/gc-ages/fit_normal_valcin.py).
     """
 
-    def __init__(self, mu=11.89, sigma=0.98, t_max=13.8):
+    def __init__(self, mu=11.758, sigma=0.719, t_max=13.8):
         self._mu = mu
         self._sigma = sigma
         self._tmax = t_max
@@ -144,7 +148,7 @@ class FiducialFeHModel(FeHModel):
     """
     Gaussian [Fe/H] distribution, MCMC posterior medians for the 58 accreted
     Milky Way GCs (accreted_Rgc_w_mass_prog.csv matched to mwgc_clusters_feh.csv;
-    see gchords_modeling/mwgcs/fit_feh.ipynb).
+    see gchords_modeling/mwgc-observables/mw_gc_catalogs/fit_feh.ipynb).
     """
 
     def __init__(self, mu=-1.627, sigma=0.417):
@@ -375,8 +379,8 @@ class FlexibleMassLightRatioGCLF(GCLuminosityFunction):
 
         if return_L:
             # sample log M/L ratios and convert masses to luminosities
-            log_ml = self.ml_model.sample(n_draws)
-            luminosities = masses / (10 ** log_ml)
+            ln_ml = self.ml_model.sample(n_draws)
+            luminosities = masses / np.exp(ln_ml)
             return masses, luminosities
 
         return masses
@@ -448,8 +452,8 @@ class PowerLawGCMF(GCLuminosityFunction):
         masses = self.icdf(u)
 
         if return_L:
-            log_ml = self.ml_model.sample(n_draws)
-            luminosities = masses / (10**log_ml)
+            ln_ml = self.ml_model.sample(n_draws)
+            luminosities = masses / np.exp(ln_ml)
             return masses, luminosities
 
         return masses
@@ -603,8 +607,8 @@ class SchechterLognormalGCMF(GCLuminosityFunction):
         masses = self.icdf(u)
 
         if return_L:
-            log_ml = self.ml_model.sample(n_draws)
-            luminosities = masses / (10**log_ml)
+            ln_ml = self.ml_model.sample(n_draws)
+            luminosities = masses / np.exp(ln_ml)
             return masses, luminosities
 
         return masses
@@ -780,7 +784,7 @@ class GCSMassHarrisModel(GCSMassModel):
 
 
 class GCSMassDornanModel(GCSMassModel):
-    def __init__(self, slope=0.9257, intercept=-3.5645, scatter=0.3, seed=None):
+    def __init__(self, slope=1.1314, intercept=-5.8509, scatter=0.3, seed=None):
         """
         Implementation of the Dornan and Harris (2026) halo mass–GCS mass relation
         refit to the Dornan dwarf galaxy catalog (except for Fornax Deep Survey)
@@ -813,8 +817,8 @@ class GCSMassDornanModel(GCSMassModel):
 class GCSDornanMassInSitu(GCSMassModel):
     def __init__(
         self,
-        slope=0.9257,
-        intercept=-3.5645,
+        slope=1.1314,
+        intercept=-5.8509,
         scatter=0.3,
         masses=None,
         z_eval=None,
@@ -874,8 +878,8 @@ class GCSDornanMixture(GCSMassModel):
     def __init__(
         self,
         alpha=0.5,
-        slope=0.9257,
-        intercept=-3.5645,
+        slope=1.1314,
+        intercept=-5.8509,
         scatter=0.3,
         masses=None,
         z_eval=None,
@@ -1019,6 +1023,11 @@ class GCMFVillegas(GaussianGCLF):
         self.icdf = _lognormal_icdf(log_M_star, sigma_logM)
 
 class GChordsMassLightRatioModel(MassLightRatioModel):
+    """
+    Two-component Gaussian mixture in ln(M/L_V) (base e, V band, solar units), fitted to
+    the catalog of Baumgardt et al. 2020 (https://arxiv.org/abs/2009.09611).
+    sample() returns ln(M/L_V): use np.exp to convert it.
+    """
     def __init__(self):
         self.mu1    = 0.612
         self.mu2    = 0.67

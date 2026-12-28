@@ -6,6 +6,7 @@ import symlib
 from tqdm import tqdm
 from scipy.interpolate import UnivariateSpline, PchipInterpolator
 from gchords.sampler import ValcinAgeModel
+from gchords.size import LognormalGCSizeModel
 from gchords import potential
 
 def _profile_fit(sph, halo, snapshot):
@@ -142,13 +143,14 @@ def circular_radius_samples(tidal_data, circular_tidal_data, write_dir=None):
 
 class GChords(object):
     def __init__(
-        self, interface, gc_halo_model, age_model=None, feh_model=None, **kwargs
+        self, interface, gc_halo_model, age_model=None, feh_model=None, size_model=None, **kwargs
     ):
         self.interface = interface
         self.gc_halo_model = gc_halo_model
         self.age_model = age_model if age_model is not None else ValcinAgeModel()
         # None => use [Fe/H] of the tagged star particle
         self.feh_model = feh_model
+        self.size_model = size_model if size_model is not None else LognormalGCSizeModel()
         self.particle_tags = None
         # particle tagging with Nimbus
         self.weights, _, _ = symlib.tag_stars(
@@ -287,6 +289,9 @@ class GChords(object):
             df = df.copy() if df is self.particle_tags else df
             df["is_bound"] = is_bound
 
+        if "mean_sb_v" in df.columns:
+            df = df[[c for c in df.columns if c != "mean_sb_v"] + ["mean_sb_v"]]
+
         for k, f in enumerate(self.pool_files):
             df.iloc[self.pool_boundaries[k]:self.pool_boundaries[k + 1]].to_csv(f, index=False)
 
@@ -309,6 +314,7 @@ class GChords(object):
                     "feh",
                     "a_form",
                     "infall_host_mstar",
+                    "gc_rhalf",
                 ]
             )
         
@@ -409,6 +415,8 @@ class GChords(object):
             return
 
         self.particle_tags = pd.concat(rows, ignore_index=True)
+        # drawn last, so that a seeded run gives the same clusters as before sizes were added
+        self.particle_tags["gc_rhalf"] = self.size_model.sample(len(self.particle_tags))
         self.particle_tags.to_csv(write_dir, index=False)
 
     
@@ -1009,12 +1017,26 @@ class GChords(object):
                     extra = dict(circular_time=circ_t, circular_tidal_strength=circ_ts[:, pos])
                 self.particle_tags["evolved_mass"].values[i] = mass_loss_model.evolve_mass(initial_mass=self.particle_tags["gc_mass"].values[i], time=t_i, tidal_strength=st_i, integrated=False, **extra)
 
+        self.add_surface_brightness()
         self.particle_tags.to_csv(write_dir, index=False)
 
         if self.pool_files is not None:
             self.write_to_pool(xv=False)
 
         return self.particle_tags['evolved_mass'].values
+
+    def add_surface_brightness(self):
+        '''
+        Add mean_sb_v, the present-day mean V-band surface brightness inside the projected half-light radius
+        [mag/arcsec^2, no extinction], as the last column of particle_tags. Each cluster keeps its initial M/L.
+        Fully disrupted clusters get inf. Tags without gc_rhalf (made before GC sizes were added) are left as is.
+        '''
+        tags = self.particle_tags
+        if "gc_rhalf" not in tags.columns:
+            print("No gc_rhalf in particle_tags: mean_sb_v is not computed.")
+            return
+        luminosity = tags["evolved_mass"].values * tags["gc_lum"].values / tags["gc_mass"].values
+        tags["mean_sb_v"] = self.size_model.profile.mean_surface_brightness(tags["gc_rhalf"].values, luminosity)
 
     def check_consistency(
         self,
