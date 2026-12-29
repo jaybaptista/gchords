@@ -6,7 +6,7 @@ import matplotlib.pyplot as plt
 import matplotlib.patheffects as pe
 # %%
 
-mix_model_1 = gchords.GCSDornanMixture(scatter=0, alpha=0.2)
+mix_model_1 = gchords.GCSDornanMixture(scatter=0, alpha=0.2, z_form_weight=True)
 um = gchords.UniverseMachineMStarFit(scatter=0)
 
 # Inset plot 
@@ -37,6 +37,32 @@ ax.set_xlim(3.5, 12)
 ax.set_ylim(5, 9)
 
 plt.show()
+# %%
+
+# Inset plot 
+
+fig, ax = plt.subplots(dpi=400, figsize=(2,2))
+
+masses = np.logspace(5, 14, 100)
+
+zs = [0, 2, 5, 10]
+colors = ['k', 'k', 'k', 'k']
+alphas = [1, .7, .3, .1]
+lws = [1, 1, 1, 1]
+for z in zs:
+    smass = um.m_star(masses, z=z)
+    ax.plot(np.log10(masses), np.log10(smass / masses), color=colors[zs.index(z)], alpha=alphas[zs.index(z)], linewidth=lws[zs.index(z)])
+
+
+ax.set_xlabel(r'$\log_{10} (M_\star / M_\odot)$', fontsize=18)
+ax.set_ylabel(r'$\log_{10} (M_ / M_\star)$', fontsize=18)
+
+# ax.set_xlim(3.5, 12)
+# ax.set_ylim(5, 9)
+
+plt.show()
+
+
 # %%
 # Figure 1 — GC halo connection plot
 fig, ax = plt.subplots(3, 1, dpi=400, figsize=(4,7), sharex=True, sharey=True)
